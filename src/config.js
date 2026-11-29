@@ -171,10 +171,18 @@ const config = {
   // confirmation releases it at once; admin can confirm on the
   // patient's behalf. Overridable by PACKAGE_DAY_AUTO_RELEASE_MS.
   packageDayAutoReleaseMs: envInt('PACKAGE_DAY_AUTO_RELEASE_MS', 72 * 60 * 60 * 1000),
+  // v2.1.14 — ATS re-evaluation cycle (owner-approved 29 Nov 2026):
+  // every provider is re-evaluated at most once per cycle (default 6
+  // months): points + tier are recomputed, and certificate/course
+  // verifications older than the cycle are STALE — they stop counting
+  // toward points until the admin re-verifies them. Overridable by
+  // REEVALUATION_INTERVAL_MS (tests set it small). Re-evaluation
+  // NEVER suspends or bans anyone (admin-only decision).
+  reevaluationIntervalMs: envInt('REEVALUATION_INTERVAL_MS', 180 * 24 * 60 * 60 * 1000),
   // v2.0.8 — Terms & Conditions version. Registration and booking
   // creation require acceptedTerms=true AND termsVersion to match this
   // value; bumping it forces every user to re-accept (see /api/me/terms).
-  termsVersion: '1.0',
+  termsVersion: '1.1',
   // v2.1.7 — in-app update checker: the latest published APK. Read from
   // env at boot; all empty/zero until a release is published (v2.1.8's
   // release step sets LATEST_APP_* + hosts the APK). force=false by

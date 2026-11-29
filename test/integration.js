@@ -30,7 +30,7 @@ const server = app.listen(PORT, async () => {
     else { fail++; results.push(`  FAIL ${name}${extra ? ' — ' + extra : ''}`); }
   }
   // v2.0.8 — Terms acceptance is mandatory for booking creation.
-  const TERMS = { acceptedTerms: true, termsVersion: '1.0' };
+  const TERMS = { acceptedTerms: true, termsVersion: '1.1' };
   async function call(method, p, body, token) {
     return new Promise((resolve) => {
       const data = body ? JSON.stringify(body) : null;
@@ -45,7 +45,7 @@ const server = app.listen(PORT, async () => {
   try {
     // 1. bootstrap in FRONTEND shape
     let r = await call('GET', '/api/bootstrap');
-    check('bootstrap services have id+price', r.status === 200 && Array.isArray(r.body.services) && r.body.services[0].id === 'standard' && r.body.services[0].price === 250, JSON.stringify(r.body).slice(0, 200));
+    check('bootstrap services have id+price', r.status === 200 && Array.isArray(r.body.services) && r.body.services[0].id === 'standard' && r.body.services[0].price === 450, JSON.stringify(r.body).slice(0, 200));
     check('bootstrap tourist ids doctor/iv/dressing/nurse', Array.isArray(r.body.tourist) && r.body.tourist.some((t) => t.id === 'doctor' && t.usd === 55));
     check('bootstrap distanceTiers + mockMode', Array.isArray(r.body.distanceTiers) && r.body.mockMode === true);
     // v2.1.2 — languages + language-test info in bootstrap, /api/languages.
@@ -53,7 +53,7 @@ const server = app.listen(PORT, async () => {
     r = await call('GET', '/api/languages');
     check('GET /api/languages public -> 7 testable languages', r.status === 200 && Array.isArray(r.body.languages) && r.body.languages.length === 7 && r.body.languages.every((l) => l.testAvailable === true), JSON.stringify(r.body).slice(0, 200));
     r = await call('GET', '/api/terms');
-    check('terms v1.0 carries the intermediary clause (AR + EN)', r.status === 200 && r.body.version === '1.0' && String(r.body.textAr || '').includes('وسيط تقني يربط بينهما') && String(r.body.textEn || '').includes('technical intermediary'), JSON.stringify({ version: r.body.version }));
+    check('terms v1.1 carries the intermediary clause (AR + EN)', r.status === 200 && r.body.version === '1.1' && String(r.body.textAr || '').includes('وسيط تقني يربط بينهما') && String(r.body.textEn || '').includes('technical intermediary'), JSON.stringify({ version: r.body.version }));
 
     // 2. legacy OTP paths (frontend: /api/auth/otp/*), token alias
     r = await call('POST', '/api/auth/otp/request', { phone: '01012345678', channel: 'whatsapp' });
@@ -138,10 +138,10 @@ const server = app.listen(PORT, async () => {
       name: 'Test Patient', phone: '01099999999', service: 'standard', date: '2027-06-15', time: '10:00',
       address: 'Test St', km: 8, transportProvided: false, paymentMethod: 'cash', charterAccepted: true,
     }, patTokenEarly);
-    check('frontend-shaped booking 201, fee +100 at 8km', r.status === 201 && r.body.total === 350 && r.body.amountEgp === 350, JSON.stringify(r.body).slice(0, 300));
+    check('frontend-shaped booking 201, fee +100 at 8km', r.status === 201 && r.body.total === 550 && r.body.amountEgp === 550, JSON.stringify(r.body).slice(0, 300));
     check('v2.0.1 booking shows canCancel + arrival progress', r.body.canCancel === true && r.body.arrival && typeof r.body.arrival.progressPct === 'number', JSON.stringify(r.body).slice(0, 200));
     const bkId = r.body.id;
-    check('booking has service/total aliases', r.body.service === 'standard' && r.body.total === 350);
+    check('booking has service/total aliases', r.body.service === 'standard' && r.body.total === 550);
 
     // assistant band mapping
     const RECEIPT_JPEG = 'data:image/jpeg;base64,' + Buffer.from('fake-receipt-jpeg-bytes').toString('base64');
@@ -149,14 +149,14 @@ const server = app.listen(PORT, async () => {
       name: 'Test Patient', service: 'asst_5_9', km: 2, paymentMethod: 'instapay', charterAccepted: true,
       receiptImage: RECEIPT_JPEG, // v2.1.6 (C6): online payment requires a receipt at creation
     }, patTokenEarly);
-    check('assistant band asst_5_9 -> 235 EGP', r.status === 201 && r.body.total === 235, JSON.stringify(r.body).slice(0, 200));
+    check('assistant band asst_5_9 -> 450 EGP (launch list: all assistant bands 450)', r.status === 201 && r.body.total === 450, JSON.stringify(r.body).slice(0, 200));
 
     // postop via /bookings with frontend postop payload: v2.1.1 — no
     // distanceKm and no hotel -> 400 distance_required (no silent 0 km).
     r = await call('POST', '/api/bookings', { ...TERMS, name: 'Postop', service: 'postop', operation: 'Appendectomy', paymentMethod: 'cash', charterAccepted: true }, patTokenEarly);
     check('postop via bookings without km -> 400 distance_required', r.status === 400 && r.body.error === 'distance_required', JSON.stringify(r.body).slice(0, 200));
     r = await call('POST', '/api/bookings', { ...TERMS, name: 'Postop', service: 'postop', operation: 'Appendectomy', paymentMethod: 'cash', charterAccepted: true, distanceKm: 2 }, patTokenEarly);
-    check('postop via bookings with km 2 -> 201, 1400', r.status === 201 && r.body.total === 1400, JSON.stringify(r.body).slice(0, 200));
+    check('postop via bookings with km 2 -> 201, 800', r.status === 201 && r.body.total === 800, JSON.stringify(r.body).slice(0, 200));
 
     // 7. legacy confirm paths
     r = await call('POST', `/api/bookings/${bkId}/cancel`, {}, provToken);
@@ -196,9 +196,9 @@ const server = app.listen(PORT, async () => {
         store.data.bookings[id] = {
           id, kind: 'standard', patientPhone: '01099999999', patientName: 'Seed Patient',
           serviceCode: 'standard', serviceName: 'Standard visit', status: 'released',
-          amountEgp: 250, baseEgp: 250, distanceFeeEgp: 0,
-          providerId: 'prov_demo_starter', commissionPct: 15,
-          providerShareEgp: 212, appShareEgp: 38,
+          amountEgp: 450, baseEgp: 450, distanceFeeEgp: 0,
+          providerId: 'prov_demo_starter', commissionPct: 30,
+          providerShareEgp: 315, appShareEgp: 135,
           releasedAt: seedNow, createdAt: seedNow, acceptedAt: seedNow,
           complaintDeadline: null, complaintStatus: null, circumventionHold: false,
           cashCollectedByProvider: false, voucherDiscountEgp: 0,
@@ -206,7 +206,7 @@ const server = app.listen(PORT, async () => {
       }
     }
     r = await call('GET', '/api/terms');
-    check('terms v1.0 carries reversed rates 15/12/8, no 1,200 bonus', r.status === 200 && r.body.version === '1.0' && r.body.textAr.includes('Starter 15%') && r.body.textAr.includes('Elite 8%') && !r.body.textAr.includes('1,200 جنيه'), JSON.stringify(r.body).slice(0, 200));
+    check('terms v1.1 carries stepped rates 30/25/20 -> 15/12/8, no 1,200 bonus', r.status === 200 && r.body.version === '1.1' && r.body.textAr.includes('Starter 30%') && r.body.textAr.includes('Elite 20%') && r.body.textAr.includes('15/12/8') && !r.body.textAr.includes('1,200 جنيه'), JSON.stringify(r.body).slice(0, 200));
     r = await call('GET', '/api/bootstrap');
     check('bootstrap has promo field, inactive', r.status === 200 && r.body.promo && r.body.promo.active === false, JSON.stringify(r.body.promo));
     // Volume bonus v2.1.1 thresholds 15/30/60 (highest only).
@@ -214,17 +214,17 @@ const server = app.listen(PORT, async () => {
     seedReleased(30, 'seed30-');
     r = await call('GET', '/api/providers/wallet', null, provToken);
     check('30 cases -> bonus 1000, title الممرض الذهبي, next 60', r.status === 200 && r.body.monthlyCases === 30 && r.body.volumeBonusEgp === 1000 && r.body.volumeBonus.title === 'الممرض الذهبي' && r.body.volumeBonus.nextBonusAt === 60 && r.body.volumeBonus.casesToNextBonus === 30, JSON.stringify(r.body.volumeBonus));
-    check('wallet totals: 30x212 + 1000 bonus = 7360 owed', r.body.totals.volumeBonusEgp === 1000 && r.body.totals.appOwesProviderEgp === 7360, JSON.stringify(r.body.totals));
+    check('wallet totals: 30x315 + 1000 bonus = 10450 owed', r.body.totals.volumeBonusEgp === 1000 && r.body.totals.appOwesProviderEgp === 10450, JSON.stringify(r.body.totals));
     // 60 cases -> 1,500 (highest only), title Star, no next tier.
     seedReleased(30, 'seed60-');
     r = await call('GET', '/api/providers/wallet', null, provToken);
     check('60 cases -> bonus 1500, title النجم المميز, no next', r.status === 200 && r.body.monthlyCases === 60 && r.body.volumeBonusEgp === 1500 && r.body.volumeBonus.title === 'النجم المميز' && r.body.volumeBonus.nextBonusAt === null && r.body.volumeBonus.casesToNextBonus === null, JSON.stringify(r.body.volumeBonus));
-    check('wallet totals: 60x212 + 1500 bonus = 14220 owed', r.body.totals.volumeBonusEgp === 1500 && r.body.totals.appOwesProviderEgp === 14220, JSON.stringify(r.body.totals));
+    check('wallet totals: 60x315 + 1500 bonus = 20400 owed', r.body.totals.volumeBonusEgp === 1500 && r.body.totals.appOwesProviderEgp === 20400, JSON.stringify(r.body.totals));
     // 100 cases -> still 1,500 (highest only, NOT stacked), title Star.
     seedReleased(40, 'seed100-');
     r = await call('GET', '/api/providers/wallet', null, provToken);
     check('100 cases -> bonus 1500 (highest only), title النجم المميز, no next', r.status === 200 && r.body.monthlyCases === 100 && r.body.volumeBonusEgp === 1500 && r.body.volumeBonus.title === 'النجم المميز' && r.body.volumeBonus.nextBonusAt === null && r.body.volumeBonus.casesToNextBonus === null, JSON.stringify(r.body.volumeBonus));
-    check('wallet totals: 100x212 + 1500 bonus = 22700 owed', r.body.totals.volumeBonusEgp === 1500 && r.body.totals.appOwesProviderEgp === 22700, JSON.stringify(r.body.totals));
+    check('wallet totals: 100x315 + 1500 bonus = 33000 owed', r.body.totals.volumeBonusEgp === 1500 && r.body.totals.appOwesProviderEgp === 33000, JSON.stringify(r.body.totals));
     // Voucher expiry: an expired voucher is not listed as active and is
     // never applied at booking; an active one applies.
     const patToken = patTokenEarly;
@@ -238,13 +238,13 @@ const server = app.listen(PORT, async () => {
       patientName: 'Expiry Test', serviceCode: 'standard', paymentMethod: 'cash_receipt',
       distanceKm: 8, respectCharterAccepted: true, triage: { dangerSigns: [] },
     }, patToken);
-    check('expired voucher never applies at booking', r.status === 201 && r.body.amountEgp === 350 && r.body.amountPayableEgp === 350 && r.body.voucherId == null, JSON.stringify(r.body).slice(0, 200));
+    check('expired voucher never applies at booking', r.status === 201 && r.body.amountEgp === 550 && r.body.amountPayableEgp === 550 && r.body.voucherId == null, JSON.stringify(r.body).slice(0, 200));
     store.data.vouchers.push({ id: 'vou-active', patientPhone: '01099999999', amountEgp: 50, issuedAt: new Date().toISOString(), expiresAt: future, minBookingEgp: 300, status: 'active', sourceBookingId: null, usedBookingId: null, usedAt: null });
     r = await call('POST', '/api/bookings', { ...TERMS,
       patientName: 'Expiry Test', serviceCode: 'standard', paymentMethod: 'cash_receipt',
       distanceKm: 8, respectCharterAccepted: true, triage: { dangerSigns: [] },
     }, patToken);
-    check('active voucher applies at booking (payable 300)', r.status === 201 && r.body.amountEgp === 350 && r.body.amountPayableEgp === 300 && r.body.voucherId === 'vou-active', JSON.stringify(r.body).slice(0, 200));
+    check('active voucher applies at booking (payable 500)', r.status === 201 && r.body.amountEgp === 550 && r.body.amountPayableEgp === 500 && r.body.voucherId === 'vou-active', JSON.stringify(r.body).slice(0, 200));
 
     // 11. v2.1.3: monthly packages — full lifecycle with a fast-forwarded
     // month (in-process store: the 26+4 days are logged by the test, then

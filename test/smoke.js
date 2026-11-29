@@ -9,7 +9,8 @@ const { spawn } = require('child_process');
 
 // v2.1.1: correct answers come from the server catalog (the test knows
 // the bank, not the API — the API never leaks 'correct' or red flags).
-const { MCQ, ENGLISH_CHECK, LANGUAGE_TESTS, LANGUAGE_TEST_TOPICS } = require('../src/catalog');
+const { MCQ, ENGLISH_CHECK, LANGUAGE_TESTS, LANGUAGE_TEST_TOPICS, priceForPhase } = require('../src/catalog');
+const { isoWeekKey } = require('../src/points'); // §39: move a settlement to last week
 const LANG_CORRECT = {}; for (const [lang, qs] of Object.entries(LANGUAGE_TESTS)) for (const q of qs) LANG_CORRECT[`${lang}:${q.id}`] = q.correct;
 
 // Test-only admin PIN: generated fresh on every run (never a fixed value).
@@ -45,7 +46,7 @@ async function req(method, p, { token, body, admin, origin, monitorToken, xff } 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // v2.0.8 — registration + every booking creation must accept the current
 // Terms & Conditions (acceptedTerms=true, termsVersion='1.0').
-const TERMS = { acceptedTerms: true, termsVersion: '1.0' };
+const TERMS = { acceptedTerms: true, termsVersion: '1.1' };
 
 async function main() {
   if (fs.existsSync(DATA_FILE)) fs.unlinkSync(DATA_FILE);
@@ -101,17 +102,19 @@ async function main() {
     // phone, the licence unique per phone, and the server terms record
     // must exist first (POST /api/me/terms with the OTP token).
     async function registerProvider(phone, role, extra = {}) {
-      await req('POST', '/api/otp/request', { body: { phone, channel: 'whatsapp' } });
+      await req('POST', '/api/otp/request', { xff: extra.xff, body: { phone, channel: 'whatsapp' } });
       const code = await mockCode(phone);
-      const v = await req('POST', '/api/otp/verify', { body: { phone, code } });
+      const v = await req('POST', '/api/otp/verify', { xff: extra.xff, body: { phone, code } });
       const tok = v.json?.accessToken;
-      await req('POST', '/api/me/terms', { token: tok, body: { acceptedTerms: true, termsVersion: '1.0' } });
+      await req('POST', '/api/me/terms', { xff: extra.xff, token: tok, body: { acceptedTerms: true, termsVersion: '1.1' } });
       const nationalId = `303041901${phone.slice(-4)}1`;
       const reg = await req('POST', '/api/providers/register', { token: tok, body: { ...TERMS,
         name: `Test ${role}`, providerType: role, role, nationalId, licenseNo: `LIC-${phone.slice(-4)}`,
-        certificates: extra.certificates || [],
+        qualification: extra.qualification || 'دبلوم فني تمريض',
+        certificates: extra.certificates || [{ name: 'BLS' }],
+        city: extra.city || 'el-quseir', // v2.1.14 (§39): city under test (default Quseir)
       } });
-      const login = await req('POST', '/api/auth/login-phone', { body: { phone, role: 'provider' } });
+      const login = await req('POST', '/api/auth/login-phone', { xff: extra.xff, body: { phone, role: 'provider' } });
       // v2.1.2: the run makes ~23 login-phone calls against the 20/15min
       // IP limiter, so a late registration's re-login can 429 — fall
       // back to the registration response for the id (the OTP token
@@ -198,8 +201,8 @@ async function main() {
     check('bootstrap 200', r.status === 200, JSON.stringify(r.json));
     check('bootstrap has services + prices', Array.isArray(r.json?.services) && r.json.services.length >= 12);
     check('bootstrap has NO payment number', JSON.stringify(r.json).indexOf('01008629060') === -1);
-    check('bootstrap standard price is 250', r.json.services.find((s) => s.code === 'standard')?.price_egp === 250);
-    check('bootstrap dressing price is 275', r.json.services.find((s) => s.code === 'dressing')?.price_egp === 275);
+    check('bootstrap standard price is 450 (v2.1.14 launch)', r.json.services.find((s) => s.code === 'standard')?.price_egp === 450);
+    check('bootstrap dressing price is 500 (v2.1.14 launch)', r.json.services.find((s) => s.code === 'dressing')?.price_egp === 500);
 
     // --- 2. phone-only access fails ------------------------------------
     console.log('\n[phone-only auth]');
@@ -275,7 +278,7 @@ async function main() {
       return rr;
     }
     const feeCases = [
-      [3, 250], [6, 250], [7, 350], [10, 350], [15, 450], [20, 450], [30, 600], [35, 750],
+      [3, 450], [6, 450], [7, 550], [10, 550], [15, 650], [20, 650], [30, 800], [35, 950],
     ];
     for (const [km, expected] of feeCases) {
       const rr = await bookAt(km);
@@ -284,9 +287,9 @@ async function main() {
     let rr = await bookAt(40);
     check('distance 40km -> 422 contract_required', rr.status === 422 && rr.json?.error === 'contract_required', JSON.stringify(rr.json));
     rr = await bookAt(30, { transport: 'roundtrip' });
-    check('roundtrip transport -> fee 0 (total 250)', rr.status === 201 && rr.json?.amountEgp === 250, JSON.stringify(rr.json));
+    check('roundtrip transport -> fee 0 (total 450)', rr.status === 201 && rr.json?.amountEgp === 450, JSON.stringify(rr.json));
     rr = await bookAt(30, { transport: 'oneway' });
-    check('one-way transport -> 50% fee (total 425)', rr.status === 201 && rr.json?.amountEgp === 425, JSON.stringify(rr.json));
+    check('one-way transport -> 50% fee (total 625)', rr.status === 201 && rr.json?.amountEgp === 625, JSON.stringify(rr.json));
     // payment number must NOT appear before confirmation
     check('unconfirmed booking hides payment number', JSON.stringify(rr.json).indexOf('01008629060') === -1);
 
@@ -383,7 +386,7 @@ async function main() {
       distanceKm: 8, respectCharterAccepted: true, triage: { dangerSigns: [] },
       receiptImage: RECEIPT_JPEG, // v2.1.6 (C6): online payment requires a receipt at creation
     } });
-    check('booking created held, total 275+100=375', r.status === 201 && r.json?.status === 'held' && r.json?.amountEgp === 375, JSON.stringify(r.json));
+    check('booking created held, total 500+100=600', r.status === 201 && r.json?.status === 'held' && r.json?.amountEgp === 600, JSON.stringify(r.json));
     const bkId = r.json?.id;
     // v2.1.6 (C6): the receipt must be approved before the provider can accept.
     r = await req('POST', `/api/admin/bookings/${bkId}/receipt/approve`, { token: adminToken, body: {} });
@@ -394,7 +397,7 @@ async function main() {
     // Provider 1 (passed) accepts.
     r = await req('POST', `/api/bookings/${bkId}/accept`, { token: provToken });
     check('provider accepts -> accepted, payment number now shown', r.status === 200 && r.json?.status === 'accepted' && JSON.stringify(r.json).indexOf('01008629060') !== -1, JSON.stringify(r.json));
-    check('commission locked at accept (Starter 15% — reversed rates, v2.0.9)', r.json?.commissionPct === 15);
+    check('commission locked at accept (Starter 30% — stepped launch rates, v2.1.14)', r.json?.commissionPct === 30);
     // Another patient cannot see it.
     const other = await req('POST', '/api/otp/request', { body: { phone: '01099999999', channel: 'sms' } });
     const mm = await mockCode('01099999999');
@@ -417,15 +420,15 @@ async function main() {
     r = await req('POST', `/api/bookings/${bkId}/confirm-patient`, { token: patientToken2 });
     check('patient confirms -> patient_confirmed', r.status === 200 && r.json?.status === 'patient_confirmed', JSON.stringify(r.json));
     r = await req('POST', `/api/bookings/${bkId}/review`, { token: patientToken2, body: { rating: 5, comment: 'Great, professional nurse.', circumventionReported: false } });
-    // v2.1.13 (M33): commission on the SERVICE base only (275), not the
-    // total — app 15% of 275 = 41, provider 375 − 41 = 334 (distance
+    // v2.1.14: commission on the SERVICE base only (500), not the
+    // total — app 30% of 500 = 150, provider 600 − 150 = 450 (distance
     // fee 100 is pass-through, kept in full by the provider).
-    check('review -> released, app 15% of 275 = 41, provider 334', r.status === 200 && r.json?.status === 'released' && r.json?.appShareEgp === 41 && r.json?.providerShareEgp === 334, JSON.stringify(r.json));
+    check('review -> released, app 30% of 500 = 150, provider 450', r.status === 200 && r.json?.status === 'released' && r.json?.appShareEgp === 150 && r.json?.providerShareEgp === 450, JSON.stringify(r.json));
     // Wallet ledger reflects it.
     r = await req('GET', '/api/providers/wallet', { token: provToken });
     const entry = r.json?.ledger?.find((l) => l.bookingId === bkId);
     // v2.0.1: released but inside the 24h complaint window -> held, not settleable yet.
-    check('wallet ledger: released amount held for complaint window (334)', r.status === 200 && entry?.direction === 'complaint_hold' && entry?.amountEgp === 334 && r.json?.totals?.complaintHoldEgp === 334, JSON.stringify(r.json?.totals));
+    check('wallet ledger: released amount held for complaint window (450)', r.status === 200 && entry?.direction === 'complaint_hold' && entry?.amountEgp === 450 && r.json?.totals?.complaintHoldEgp === 450, JSON.stringify(r.json?.totals));
     check('wallet has next Thursday settlement', !!r.json?.nextSettlementThursday);
     // v2.1.13 (B1): cash-collected is a MANUAL override for cash
     // bookings only — this booking is instapay, so it must refuse.
@@ -481,14 +484,14 @@ async function main() {
     // --- 11. NPWT + post-op ---------------------------------------------
     console.log('\n[npwt + postop]');
     r = await req('POST', '/api/npwt/calculate', { token: patientToken2, body: { days: 14, kitPrice: 300 } });
-    check('NPWT 14d: 5 dressings, total 5500', r.status === 200 && r.json?.dressings === 5 && r.json?.totalEgp === 5500, JSON.stringify(r.json));
+    check('NPWT 14d: 5 dressings, total 5750 (v2.1.14: 1000 rental + 5x650 + 5x300)', r.status === 200 && r.json?.dressings === 5 && r.json?.totalEgp === 5750, JSON.stringify(r.json));
     check('NPWT requires doctor order', r.json?.requiresDoctorOrder === true && !!r.json?.warning);
     r = await req('POST', '/api/postop', { token: patientToken2, body: { ...TERMS,
       patientName: 'Test Patient', surgeryType: 'Appendectomy', paymentMethod: 'instapay',
       distanceKm: 3, respectCharterAccepted: true,
       receiptImage: RECEIPT_JPEG, // v2.1.6 (C6): online payment requires a receipt at creation
     } });
-    check('post-op booking 1400', r.status === 201 && r.json?.amountEgp === 1400 && r.json?.kind === 'postop', JSON.stringify(r.json));
+    check('post-op booking 800 (v2.1.14 launch price)', r.status === 201 && r.json?.amountEgp === 800 && r.json?.kind === 'postop', JSON.stringify(r.json));
 
     // --- 12. provider registration hashing -------------------------------
     console.log('\n[provider register]');
@@ -498,9 +501,10 @@ async function main() {
     const nl = await req('POST', '/api/otp/verify', { body: { phone: newPhone, code: nm || '000000' } });
     const newToken = nl.json?.accessToken;
     // v2.1.13 (M19): the server terms record must exist before registering.
-    await req('POST', '/api/me/terms', { token: newToken, body: { acceptedTerms: true, termsVersion: '1.0' } });
+    await req('POST', '/api/me/terms', { token: newToken, body: { acceptedTerms: true, termsVersion: '1.1' } });
     r = await req('POST', '/api/providers/register', { token: newToken, body: { ...TERMS,
       name: 'New Nurse', role: 'nurse', nationalId: '30304190155551', licenseNo: 'LIC-98765',
+      qualification: 'دبلوم فني تمريض',
       certificates: ['BLS'], extraLanguages: [{ language: 'de', certified: true }],
     } });
     check('provider registered, nationalId/license never returned full', r.status === 201 && r.json?.nationalIdLast4 === '5551' && !JSON.stringify(r.json).includes('30304190155551') && !JSON.stringify(r.json).includes('LIC-98765'), JSON.stringify(r.json));
@@ -531,7 +535,7 @@ async function main() {
     r = await req('POST', `/api/bookings/${bkC}/accept`, { token: provToken });
     check('cancel test booking accepted', r.status === 200 && r.json?.status === 'accepted');
     r = await req('POST', `/api/bookings/${bkC}/cancel`, { token: patientToken2 });
-    check('cancel within window -> cancelled, full refund 250', r.status === 200 && r.json?.status === 'cancelled' && r.json?.refundEgp === 250, JSON.stringify(r.json));
+    check('cancel within window -> cancelled, full refund 450', r.status === 200 && r.json?.status === 'cancelled' && r.json?.refundEgp === 450, JSON.stringify(r.json));
     r = await req('POST', `/api/bookings/${bkC}/cancel`, { token: patientToken2 });
     check('cancel again -> 409', r.status === 409, JSON.stringify(r.json));
     r = await req('GET', `/api/providers/wallet`, { token: provToken });
@@ -548,7 +552,7 @@ async function main() {
     const bkLate = r.json?.id;
     await sleep(6000);
     r = await req('POST', `/api/bookings/${bkLate}/cancel`, { token: patientToken2 });
-    check('v2.1.13 (B4): held booking cancels any time, even after the window', r.status === 200 && r.json?.status === 'cancelled' && r.json?.refundEgp === 250, JSON.stringify(r.json));
+    check('v2.1.13 (B4): held booking cancels any time, even after the window', r.status === 200 && r.json?.status === 'cancelled' && r.json?.refundEgp === 450, JSON.stringify(r.json));
     r = await req('POST', '/api/bookings', { token: patientToken2, body: { ...TERMS,
       patientName: 'Test Patient', serviceCode: 'standard', paymentMethod: 'cash_receipt',
       distanceKm: 2, respectCharterAccepted: true, triage: { dangerSigns: [] },
@@ -571,16 +575,16 @@ async function main() {
     check('admin rejects complaint -> booking complaintStatus rejected', r.status === 200 && r.json?.booking?.complaintStatus === 'rejected', JSON.stringify(r.json));
     r = await req('GET', `/api/providers/wallet`, { token: provToken });
     const entry3 = r.json?.ledger?.find((l) => l.bookingId === bkId);
-    // v2.1.13 (B1/M33): this booking is instapay (cash-collected no
-    // longer applies to it), so after rejection the app owes the
-    // provider the service-based share 334.
-    check('after rejection: app owes provider 334 (instapay, now settleable)', entry3?.direction === 'app_owes_provider' && entry3?.amountEgp === 334, JSON.stringify(entry3));
+    // v2.1.14: this booking is instapay (cash-collected no longer
+    // applies to it), so after rejection the app owes the provider
+    // the service-based share 450 (600 total − 150 app share).
+    check('after rejection: app owes provider 450 (instapay, now settleable)', entry3?.direction === 'app_owes_provider' && entry3?.amountEgp === 450, JSON.stringify(entry3));
     // Refund path: complaint on the auto-released booking, admin accepts.
     r = await req('POST', `/api/bookings/${bk2}/safety-report`, { token: patientToken2, body: { type: 'complaint', description: 'Service was not satisfactory, request refund.' } });
     check('complaint on auto-released booking -> 201', r.status === 201, JSON.stringify(r.json));
     const refundReportId = r.json?.reportId;
     r = await req('POST', `/api/admin/complaints/${refundReportId}/resolve`, { token: adminToken, body: { decision: 'accepted_refund' } });
-    check('admin accepts refund -> booking refunded, refundEgp 250', r.status === 200 && r.json?.booking?.status === 'refunded' && r.json?.booking?.refundEgp === 250, JSON.stringify(r.json));
+    check('admin accepts refund -> booking refunded, refundEgp 450', r.status === 200 && r.json?.booking?.status === 'refunded' && r.json?.booking?.refundEgp === 450, JSON.stringify(r.json));
     r = await req('GET', `/api/providers/wallet`, { token: provToken });
     const refundEntry = r.json?.ledger?.find((l) => l.bookingId === bk2);
     check('refunded booking excluded from settlement', refundEntry?.direction === 'refunded' && refundEntry?.amountEgp === 0, JSON.stringify(refundEntry));
@@ -589,14 +593,14 @@ async function main() {
     console.log('\n[terms + anti-circumvention]');
     // Terms text is public; Arabic is the binding version.
     r = await req('GET', '/api/terms');
-    check('GET /api/terms -> v1.0 with Arabic text', r.status === 200 && r.json?.version === '1.0' && typeof r.json?.textAr === 'string' && r.json.textAr.includes('منع الالتفاف'), JSON.stringify(r.json)?.slice(0, 200));
+    check('GET /api/terms -> v1.1 with Arabic text', r.status === 200 && r.json?.version === '1.1' && typeof r.json?.textAr === 'string' && r.json.textAr.includes('منع الالتفاف'), JSON.stringify(r.json)?.slice(0, 200));
     // A fresh user has not accepted -> mustAccept true; accept -> false.
     const loLogin = await req('POST', '/api/auth/login-phone', { body: { phone: '01077777777' } });
     const loToken = loLogin.json?.accessToken;
     r = await req('GET', '/api/me/terms', { token: loToken });
-    check('fresh user /me/terms -> mustAccept true', r.status === 200 && r.json?.mustAccept === true && r.json?.currentVersion === '1.0', JSON.stringify(r.json));
-    r = await req('POST', '/api/me/terms', { token: loToken, body: { acceptedTerms: true, termsVersion: '1.0' } });
-    check('POST /me/terms accepts v1.0', r.status === 200 && r.json?.version === '1.0', JSON.stringify(r.json));
+    check('fresh user /me/terms -> mustAccept true', r.status === 200 && r.json?.mustAccept === true && r.json?.currentVersion === '1.1', JSON.stringify(r.json));
+    r = await req('POST', '/api/me/terms', { token: loToken, body: { acceptedTerms: true, termsVersion: '1.1' } });
+    check('POST /me/terms accepts v1.1', r.status === 200 && r.json?.version === '1.1', JSON.stringify(r.json));
     r = await req('GET', '/api/me/terms', { token: loToken });
     check('after accept /me/terms -> mustAccept false', r.status === 200 && r.json?.mustAccept === false, JSON.stringify(r.json));
     // Booking without terms -> 400; with a stale version -> 400.
@@ -634,7 +638,7 @@ async function main() {
     check('main provider temporarily Elite for the radar check', r.status === 200 && r.json?.tier === 'Elite', JSON.stringify(r.json));
     r = await req('GET', '/api/providers/radar', { token: provToken });
     const radarItem = (r.json?.pending || []).find((x) => x.id === bk8);
-    check('radar returns minimal view, no patient PII', r.status === 200 && !!radarItem && !('patientPhone' in radarItem) && !('patientName' in radarItem) && !('address' in radarItem) && !('alternateContact' in radarItem) && !('notes' in radarItem) && !('triage' in radarItem) && radarItem.serviceCode === 'standard' && radarItem.amountEgp === 250 && radarItem.eliteEarly === true && radarItem.category === 'nursing' && radarItem.riskLevel === 'standard', JSON.stringify(radarItem));
+    check('radar returns minimal view, no patient PII', r.status === 200 && !!radarItem && !('patientPhone' in radarItem) && !('patientName' in radarItem) && !('address' in radarItem) && !('alternateContact' in radarItem) && !('notes' in radarItem) && !('triage' in radarItem) && radarItem.serviceCode === 'standard' && radarItem.amountEgp === 450 && radarItem.eliteEarly === true && radarItem.category === 'nursing' && radarItem.riskLevel === 'standard', JSON.stringify(radarItem));
     r = await req('POST', '/api/admin/providers/prov_demo_pro/tier', { token: adminToken, body: { tier: 'Starter' } });
     check('main provider back to Starter after the radar check', r.status === 200 && r.json?.tier === 'Starter', JSON.stringify(r.json));
     // Radar maxKm is capped at 35.
@@ -679,7 +683,7 @@ async function main() {
     check('sweep leaves circumvention-held booking unreleased', r.json?.status === 'reviewed' && r.json?.circumventionHold === true, JSON.stringify(r.json)?.slice(0, 200));
     // Admin confirms -> patient refunded in full.
     r = await req('POST', `/api/admin/circumvention/${circReport.id}/resolve`, { token: adminToken, body: { decision: 'confirmed' } });
-    check('admin confirms circumvention -> booking refunded', r.status === 200 && r.json?.booking?.status === 'refunded' && r.json?.booking?.refundEgp === 250, JSON.stringify(r.json));
+    check('admin confirms circumvention -> booking refunded', r.status === 200 && r.json?.booking?.status === 'refunded' && r.json?.booking?.refundEgp === 450, JSON.stringify(r.json));
 
     // Full visit cycle helper (create -> accept -> vitals -> complete ->
     // patient confirm -> review -> released). Moved up from §17 so §16
@@ -721,7 +725,7 @@ async function main() {
     r = await req('GET', '/api/providers/wallet', { token: provToken });
     // v2.1.1: points auto-promoted the main provider to Pro (interview 20
     // + rating 20 = 40 points) — wallet commission follows the points tier.
-    check('provider wallet shows the warning + tier/commission/next Thursday', r.status === 200 && Array.isArray(r.json?.warnings) && r.json.warnings.length === 1 && r.json?.tier === 'Pro' && r.json?.commissionPct === 12 && !!r.json?.nextSettlementThursday, JSON.stringify(r.json)?.slice(0, 300));
+    check('provider wallet shows the warning + tier/commission/next Thursday', r.status === 200 && Array.isArray(r.json?.warnings) && r.json.warnings.length === 1 && r.json?.tier === 'Pro' && r.json?.commissionPct === 25 && !!r.json?.nextSettlementThursday, JSON.stringify(r.json)?.slice(0, 300));
     r = await req('POST', '/api/admin/providers/prov_demo_pro/suspend', { token: adminToken, body: { reason: 'Test suspension.' } });
     check('admin suspend -> 200, suspended true', r.status === 200 && r.json?.suspended === true, JSON.stringify(r.json));
     r = await req('GET', '/api/providers/radar', { token: provToken });
@@ -745,10 +749,11 @@ async function main() {
 
     // --- 17. v2.0.9: reversed commissions + volume bonus + promo months + loyalty vouchers ---
     console.log('\n[v2.0.9 reversed commissions + volume bonus + promo + vouchers]');
-    // Terms text carries the new commission line (version stays 1.0 — no
-    // forced re-acceptance for a rates change).
+    // v2.1.14: terms text carries the stepped commission (launch
+    // 30/25/20 stepping down to steady 15/12/8); terms version is 1.1
+    // (material change — users re-accept once).
     r = await req('GET', '/api/terms');
-    check('terms text has reversed rates 15/12/8, no Elite 1,200 bonus', r.status === 200 && r.json?.textAr?.includes('Starter 15%') && r.json?.textAr?.includes('Elite 8%') && !r.json?.textAr?.includes('1,200 جنيه') && r.json?.version === '1.0', JSON.stringify(r.json)?.slice(0, 200));
+    check('terms text has stepped rates 30/25/20 -> 15/12/8, no Elite 1,200 bonus', r.status === 200 && r.json?.textAr?.includes('Starter 30%') && r.json?.textAr?.includes('Elite 20%') && r.json?.textAr?.includes('15/12/8') && !r.json?.textAr?.includes('1,200 جنيه') && r.json?.version === '1.1', JSON.stringify(r.json)?.slice(0, 200));
     // --- 17a. tier rates at accept: Starter 15 / Pro 12 / Elite 8 -------
     r = await req('POST', '/api/admin/providers/prov_demo_pro/tier', { token: adminToken, body: { tier: 'Starter' } });
     check('main provider reset to Starter for tier-rate checks', r.status === 200 && r.json?.tier === 'Starter', JSON.stringify(r.json));
@@ -758,7 +763,7 @@ async function main() {
     } });
     const bkTier1 = r.json?.id;
     r = await req('POST', `/api/bookings/${bkTier1}/accept`, { token: provToken });
-    check('Starter accepts at 15%', r.status === 200 && r.json?.commissionPct === 15 && r.json?.commissionTier === 'Starter', JSON.stringify(r.json));
+    check('Starter accepts at 30% (v2.1.14 launch band)', r.status === 200 && r.json?.commissionPct === 30 && r.json?.commissionTier === 'Starter', JSON.stringify(r.json));
     r = await req('POST', '/api/admin/providers/prov_demo_pro/tier', { token: adminToken, body: { tier: 'Pro' } });
     check('admin changes tier to Pro', r.status === 200 && r.json?.tier === 'Pro', JSON.stringify(r.json));
     r = await req('POST', '/api/bookings', { token: patientToken2, body: { ...TERMS,
@@ -767,7 +772,7 @@ async function main() {
     } });
     const bkTier2 = r.json?.id;
     r = await req('POST', `/api/bookings/${bkTier2}/accept`, { token: provToken });
-    check('Pro accepts at 12%', r.status === 200 && r.json?.commissionPct === 12 && r.json?.commissionTier === 'Pro', JSON.stringify(r.json));
+    check('Pro accepts at 25% (v2.1.14 launch band)', r.status === 200 && r.json?.commissionPct === 25 && r.json?.commissionTier === 'Pro', JSON.stringify(r.json));
     r = await req('POST', '/api/admin/providers/prov_demo_pro/tier', { token: adminToken, body: { tier: 'Elite' } });
     check('admin changes tier to Elite', r.status === 200 && r.json?.tier === 'Elite', JSON.stringify(r.json));
     r = await req('POST', '/api/bookings', { token: patientToken2, body: { ...TERMS,
@@ -776,11 +781,11 @@ async function main() {
     } });
     const bkTier3 = r.json?.id;
     r = await req('POST', `/api/bookings/${bkTier3}/accept`, { token: provToken });
-    check('Elite accepts at 8%', r.status === 200 && r.json?.commissionPct === 8 && r.json?.commissionTier === 'Elite', JSON.stringify(r.json));
+    check('Elite accepts at 20% (v2.1.14 launch band)', r.status === 200 && r.json?.commissionPct === 20 && r.json?.commissionTier === 'Elite', JSON.stringify(r.json));
     r = await req('POST', '/api/admin/providers/prov_demo_pro/tier', { token: adminToken, body: { tier: 'Starter' } });
     check('admin restores tier to Starter', r.status === 200 && r.json?.tier === 'Starter', JSON.stringify(r.json));
     r = await req('GET', `/api/bookings/${bkTier1}`, { token: patientToken2 });
-    check('earlier accepted booking keeps locked 15% after tier change', r.json?.commissionPct === 15, JSON.stringify(r.json)?.slice(0, 200));
+    check('earlier accepted booking keeps locked 30% after tier change', r.json?.commissionPct === 30, JSON.stringify(r.json)?.slice(0, 200));
     // --- 17b. volume bonus: 30 cases -> 500, title, next target ---------
     const volLogin = await req('POST', '/api/auth/login-phone', { body: { phone: '01022222222' } });
     const volToken = volLogin.json?.accessToken;
@@ -802,12 +807,12 @@ async function main() {
     check('a completion crossed a cases/weekly-double threshold (earned>=1)', volEarnedPositive, 'no completion in 29 cycles earned points');
     r = await req('GET', '/api/providers/wallet', { token: provToken });
     check('wallet: 34 cases this month, bonus 1000 (new 15/30/60 thresholds), title الممرض الذهبي', r.status === 200 && r.json?.monthlyCases === 34 && r.json?.volumeBonusEgp === 1000 && r.json?.volumeBonus?.title === 'الممرض الذهبي' && r.json?.volumeBonus?.nextBonusAt === 60 && r.json?.volumeBonus?.casesToNextBonus === 26, JSON.stringify(r.json?.volumeBonus));
-    // v2.1.13 (B1/M33): bkId's complaint was REJECTED at §15, so its
-    // instapay provider share (334) is settleable at once and is owed
-    // on top of the bonus — appOwes is 334 + 1000, not 1000 alone.
-    check('wallet totals carry the 1000 bonus into what app owes provider', r.json?.totals?.volumeBonusEgp === 1000 && r.json?.totals?.appOwesProviderEgp === 1334, JSON.stringify(r.json?.totals));
+    // v2.1.14: bkId's complaint was REJECTED at §15, so its instapay
+    // provider share (450) is settleable at once and is owed on top
+    // of the bonus — appOwes is 450 + 1000, not 1000 alone.
+    check('wallet totals carry the 1000 bonus into what app owes provider', r.json?.totals?.volumeBonusEgp === 1000 && r.json?.totals?.appOwesProviderEgp === 1450, JSON.stringify(r.json?.totals));
     r = await req('GET', '/api/me/vouchers', { token: volToken });
-    check('volume patient earned vouchers (29 visits -> 7, next after 3 more)', r.status === 200 && r.json?.vouchers?.length === 7 && r.json?.completedPaidVisits === 29 && r.json?.visitsToNextVoucher === 3, JSON.stringify(r.json)?.slice(0, 300));
+    check('volume patient earned vouchers (29 visits -> 7 issued, next after 3 more)', r.status === 200 && ((r.json?.vouchers?.length || 0) + (r.json?.used?.length || 0)) === 7 && r.json?.completedPaidVisits === 29 && r.json?.visitsToNextVoucher === 3, JSON.stringify(r.json)?.slice(0, 300));
     // --- 17c. promo months ------------------------------------------------
     r = await req('POST', '/api/admin/promo', { token: adminToken, body: { commissionPct: 101 } });
     check('promo 101% -> 400', r.status === 400, JSON.stringify(r.json));
@@ -832,9 +837,9 @@ async function main() {
     r = await req('POST', `/api/bookings/${bkPromo}/accept`, { token: provToken });
     check('accept under 0% promo locks commissionPct 0', r.status === 200 && r.json?.commissionPct === 0 && r.json?.promoCommissionPct === 0, JSON.stringify(r.json));
     r = await req('GET', '/api/providers/wallet', { token: provToken });
-    // v2.1.13 (B1/M33): the bonus is paused (0), but bkId's settleable
-    // instapay share (334, complaint rejected at §15) is still owed.
-    check('wallet under 0% promo: bonus paused, title kept', r.json?.volumeBonus?.paused === true && r.json?.volumeBonusEgp === 0 && r.json?.volumeBonus?.title === 'الممرض الذهبي' && r.json?.totals?.appOwesProviderEgp === 334, JSON.stringify(r.json?.volumeBonus));
+    // v2.1.14: the bonus is paused (0), but bkId's settleable instapay
+    // share (450, complaint rejected at §15) is still owed.
+    check('wallet under 0% promo: bonus paused, title kept', r.json?.volumeBonus?.paused === true && r.json?.volumeBonusEgp === 0 && r.json?.volumeBonus?.title === 'الممرض الذهبي' && r.json?.totals?.appOwesProviderEgp === 450, JSON.stringify(r.json?.volumeBonus));
     check('wallet shows promo 0%', r.json?.promo?.active === true && r.json?.promo?.commissionPct === 0, JSON.stringify(r.json?.promo));
     r = await req('POST', '/api/admin/promo', { token: adminToken, body: { commissionPct: null } });
     check('admin clears promo -> inactive', r.status === 200 && r.json?.promo?.active === false, JSON.stringify(r.json));
@@ -848,7 +853,7 @@ async function main() {
     } });
     const bkPostPromo = r.json?.id;
     r = await req('POST', `/api/bookings/${bkPostPromo}/accept`, { token: provToken });
-    check('accept after promo cleared locks Starter 15% again', r.status === 200 && r.json?.commissionPct === 15, JSON.stringify(r.json));
+    check('accept after promo cleared locks Starter 30% again', r.status === 200 && r.json?.commissionPct === 30, JSON.stringify(r.json));
     // Promo-month cap (max 2 per calendar year): this year already used 1
     // month (the 0% promo above). A 5% promo until +40d covers Nov+Dec
     // 2026 and Jan 2027 — 2026 then uses 2, 2027 uses 1 — allowed.
@@ -869,7 +874,7 @@ async function main() {
     check('new patient has no vouchers, 4 visits to first', r.status === 200 && r.json?.vouchers?.length === 0 && r.json?.completedPaidVisits === 0 && r.json?.visitsToNextVoucher === 4, JSON.stringify(r.json));
     let vouOk = true; let vouFailStep = '';
     for (let i = 0; i < 4; i++) {
-      const cyc = await completeVisit(vouToken, 8); // 250 + 100 = 350 (>= 300 min)
+      const cyc = await completeVisit(vouToken, 8); // 450 + 100 = 550 (>= 300 min)
       if (!cyc.ok) { vouOk = false; vouFailStep = cyc.step; break; }
     }
     check('4 voucher cycles complete + release', vouOk, vouFailStep);
@@ -881,13 +886,16 @@ async function main() {
       patientName: 'Voucher Test', serviceCode: 'standard', paymentMethod: 'cash_receipt',
       distanceKm: 2, respectCharterAccepted: true, triage: { dangerSigns: [] },
     } });
-    check('250 booking does not apply the voucher (min 300)', r.status === 201 && r.json?.amountEgp === 250 && r.json?.amountPayableEgp === 250 && r.json?.voucherId == null, JSON.stringify(r.json));
+    // v2.1.14: no sub-300 service exists any more (launch minimum is 450),
+    // so the below-minimum voucher case is unreachable — the 450 booking
+    // auto-applies the voucher instead.
+    const bkVou = r.json?.id;
+    check('450 booking auto-applies voucher: payable 400, discount 50', r.status === 201 && r.json?.amountEgp === 450 && r.json?.amountPayableEgp === 400 && r.json?.voucherDiscountEgp === 50 && !!r.json?.voucherId, JSON.stringify(r.json));
     r = await req('POST', '/api/bookings', { token: vouToken, body: { ...TERMS,
       patientName: 'Voucher Test', serviceCode: 'standard', paymentMethod: 'cash_receipt',
       distanceKm: 8, respectCharterAccepted: true, triage: { dangerSigns: [] },
     } });
-    const bkVou = r.json?.id;
-    check('350 booking auto-applies voucher: payable 300, discount 50', r.status === 201 && r.json?.amountEgp === 350 && r.json?.amountPayableEgp === 300 && r.json?.voucherDiscountEgp === 50 && !!r.json?.voucherId, JSON.stringify(r.json));
+    check('no voucher left -> 550 booking pays in full', r.status === 201 && r.json?.amountEgp === 550 && r.json?.amountPayableEgp === 550 && r.json?.voucherId == null, JSON.stringify(r.json));
     r = await req('POST', '/api/admin/providers/prov_demo_pro/tier', { token: adminToken, body: { tier: 'Starter' } });
     check('main provider reset to Starter before the voucher visit accept', r.status === 200 && r.json?.tier === 'Starter', JSON.stringify(r.json));
     await req('POST', `/api/bookings/${bkVou}/accept`, { token: provToken });
@@ -895,17 +903,17 @@ async function main() {
     await req('POST', `/api/bookings/${bkVou}/complete-provider`, { token: provToken });
     await req('POST', `/api/bookings/${bkVou}/confirm-patient`, { token: vouToken });
     r = await req('POST', `/api/bookings/${bkVou}/review`, { token: vouToken, body: { rating: 5, comment: 'Used my voucher.', circumventionReported: false } });
-    // v2.1.13 (M33): commission on the SERVICE base only (250) — gross
-    // app 38, voucher 50 funded by the app, so app 0 and provider
-    // 350 − 38 = 312 (the provider is paid on the full pre-discount price).
-    check('voucher visit released: provider 312 on full price, app 0', r.status === 200 && r.json?.status === 'released' && r.json?.providerShareEgp === 312 && r.json?.appShareEgp === 0, JSON.stringify(r.json));
+    // v2.1.14 (launch commission 30%): commission on the SERVICE base
+    // (450) — gross app 135, voucher 50 funded by the app, so app 85
+    // and provider 450 − 135 = 315 (paid on the full pre-discount price).
+    check('voucher visit released: provider 315 on full price, app 85', r.status === 200 && r.json?.status === 'released' && r.json?.providerShareEgp === 315 && r.json?.appShareEgp === 85, JSON.stringify(r.json));
     r = await req('GET', '/api/me/vouchers', { token: vouToken });
     check('voucher now used, none active', r.status === 200 && r.json?.vouchers?.length === 0 && r.json?.used?.length === 1 && r.json?.used?.[0]?.usedBookingId === bkVou, JSON.stringify(r.json)?.slice(0, 300));
     r = await req('POST', '/api/bookings', { token: vouToken, body: { ...TERMS,
       patientName: 'Voucher Test', serviceCode: 'standard', paymentMethod: 'cash_receipt',
       distanceKm: 8, respectCharterAccepted: true, triage: { dangerSigns: [] },
     } });
-    check('no voucher left -> 350 booking pays in full', r.status === 201 && r.json?.amountPayableEgp === 350 && r.json?.voucherId == null, JSON.stringify(r.json));
+    check('no voucher left -> 550 booking pays in full', r.status === 201 && r.json?.amountPayableEgp === 550 && r.json?.voucherId == null, JSON.stringify(r.json));
     let vouOk2 = true;
     for (let i = 0; i < 3; i++) {
       const cyc = await completeVisit(vouToken, 8);
@@ -925,24 +933,24 @@ async function main() {
     console.log('\n[v2.1.0 notifications + high-risk + doctors + npwt booking]');
     // --- 18a. bootstrap flags + new services ---------------------------
     r = await req('GET', '/api/bootstrap');
-    check('bootstrap has 34 priced services (41 − 7: the 8 physio services unified into one 450 EGP session, v2.1.11)', r.json?.services?.length === 34, `got ${r.json?.services?.length}`);
+    check('bootstrap has 36 priced services (34 + dressing_2 + dressing_3, v2.1.14)', r.json?.services?.length === 36, `got ${r.json?.services?.length}`);
     const svc = (code) => r.json.services.find((s) => s.code === code);
-    check('catheter_insert 400 high-risk', svc('catheter_insert')?.price_egp === 400 && svc('catheter_insert')?.riskLevel === 'high', JSON.stringify(svc('catheter_insert')));
-    check('catheter_remove 300 high-risk', svc('catheter_remove')?.price_egp === 300 && svc('catheter_remove')?.riskLevel === 'high');
-    check('catheter_flush 300 high-risk', svc('catheter_flush')?.price_egp === 300 && svc('catheter_flush')?.riskLevel === 'high');
-    check('ryle_insert 400 high-risk', svc('ryle_insert')?.price_egp === 400 && svc('ryle_insert')?.riskLevel === 'high');
-    check('drain_removal 300 high-risk (owner-set)', svc('drain_removal')?.price_egp === 300 && svc('drain_removal')?.riskLevel === 'high');
-    check('trach_care 400 high-risk', svc('trach_care')?.price_egp === 400 && svc('trach_care')?.riskLevel === 'high');
-    check('iv_infusion 400 high-risk', svc('iv_infusion')?.price_egp === 400 && svc('iv_infusion')?.riskLevel === 'high');
-    check('cannula_iv 250 standard nurse-only (v2.1.13: no longer high-risk)', svc('cannula_iv')?.price_egp === 250 && svc('cannula_iv')?.riskLevel === 'standard' && svc('cannula_iv')?.nurseOnly === true);
-    check('suture_removal 250 standard + requiresDoctorOrder', svc('suture_removal')?.price_egp === 250 && svc('suture_removal')?.riskLevel === 'standard' && svc('suture_removal')?.requiresDoctorOrder === true);
-    check('standard new services priced (v2.1.13 floor 250)', svc('blood_draw')?.price_egp === 250 && svc('injection')?.price_egp === 250 && svc('vitals_check')?.price_egp === 250 && svc('stoma_care')?.price_egp === 300);
-    check('cvp_dressing 300 high-risk (owner-set 26 Nov)', svc('cvp_dressing')?.price_egp === 300 && svc('cvp_dressing')?.riskLevel === 'high' && svc('cvp_dressing')?.requiresDoctorOrder === true);
+    check('catheter_insert 750 high-risk (v2.1.14 launch price)', svc('catheter_insert')?.price_egp === 750 && svc('catheter_insert')?.riskLevel === 'high', JSON.stringify(svc('catheter_insert')));
+    check('catheter_remove 500 high-risk (v2.1.14)', svc('catheter_remove')?.price_egp === 500 && svc('catheter_remove')?.riskLevel === 'high');
+    check('catheter_flush 500 high-risk (v2.1.14)', svc('catheter_flush')?.price_egp === 500 && svc('catheter_flush')?.riskLevel === 'high');
+    check('ryle_insert 500 high-risk (v2.1.14)', svc('ryle_insert')?.price_egp === 500 && svc('ryle_insert')?.riskLevel === 'high');
+    check('drain_removal 500 high-risk (v2.1.14)', svc('drain_removal')?.price_egp === 500 && svc('drain_removal')?.riskLevel === 'high');
+    check('trach_care 500 high-risk (v2.1.14)', svc('trach_care')?.price_egp === 500 && svc('trach_care')?.riskLevel === 'high');
+    check('iv_infusion 500 high-risk (v2.1.14)', svc('iv_infusion')?.price_egp === 500 && svc('iv_infusion')?.riskLevel === 'high');
+    check('cannula_iv 500 standard nurse-only (v2.1.14)', svc('cannula_iv')?.price_egp === 500 && svc('cannula_iv')?.riskLevel === 'standard' && svc('cannula_iv')?.nurseOnly === true);
+    check('suture_removal 450 standard + requiresDoctorOrder (v2.1.14)', svc('suture_removal')?.price_egp === 450 && svc('suture_removal')?.riskLevel === 'standard' && svc('suture_removal')?.requiresDoctorOrder === true);
+    check('standard new services priced (v2.1.14 launch)', svc('blood_draw')?.price_egp === 450 && svc('injection')?.price_egp === 450 && svc('vitals_check')?.price_egp === 450 && svc('stoma_care')?.price_egp === 600);
+    check('cvp_dressing 500 high-risk (v2.1.14)', svc('cvp_dressing')?.price_egp === 500 && svc('cvp_dressing')?.riskLevel === 'high' && svc('cvp_dressing')?.requiresDoctorOrder === true);
     // v2.1.4 (owner-approved 26 Nov 2026, «سيبها: 500 / 850»): single-day
     // shift prices go BACK to 12h 500 / 24h 850 (they were 700 / 1,200
     // only in v2.1.3). The residence ladder and elderly floors are untouched.
-    check('elderly shift mobile 600 / bedridden 700 (owner-set minimums, v2.1.3)', svc('elderly_shift_mobile')?.price_egp === 600 && svc('elderly_shift_mobile')?.riskLevel === 'standard' && svc('elderly_shift_bedridden')?.price_egp === 700 && svc('elderly_shift_bedridden')?.riskLevel === 'standard');
-    check('12h shift 500 / 24h shift 850 (v2.1.4 — back from 700 / 1,200)', svc('shift12')?.price_egp === 500 && svc('shift24')?.price_egp === 850);
+    check('elderly shift mobile 850 / bedridden 850 (v2.1.14 launch)', svc('elderly_shift_mobile')?.price_egp === 850 && svc('elderly_shift_mobile')?.riskLevel === 'standard' && svc('elderly_shift_bedridden')?.price_egp === 850 && svc('elderly_shift_bedridden')?.riskLevel === 'standard');
+    check('12h shift 850 / 24h shift 1150 (v2.1.14 launch)', svc('shift12')?.price_egp === 850 && svc('shift24')?.price_egp === 1150);
     check('bootstrap highRiskServices has 10 incl npwt + cvp + iron (cannula_iv removed, v2.1.13)', Array.isArray(r.json?.highRiskServices) && r.json.highRiskServices.length === 10 && r.json.highRiskServices.includes('npwt') && !r.json.highRiskServices.includes('cannula_iv') && r.json.highRiskServices.includes('cvp_dressing') && r.json.highRiskServices.includes('iron_infusion'), JSON.stringify(r.json?.highRiskServices));
     check('bootstrap highRiskChecklist has 4 items', Array.isArray(r.json?.highRiskChecklist) && r.json.highRiskChecklist.length === 4 && r.json.highRiskChecklist.includes('sterileTechnique'), JSON.stringify(r.json?.highRiskChecklist));
     check('bootstrap otp/push/persistence flags (all off in test)', r.json?.otp?.smsConfigured === false && r.json?.otp?.whatsappConfigured === false && r.json?.push?.fcmConfigured === false && r.json?.persistence === 'file', JSON.stringify({ otp: r.json?.otp, push: r.json?.push, persistence: r.json?.persistence }));
@@ -955,12 +963,12 @@ async function main() {
     r = await bookSvc('suture_removal');
     check('suture removal without doctor order -> 400', r.status === 400, JSON.stringify(r.json));
     r = await bookSvc('suture_removal', { doctorOrder: order });
-    check('suture removal with order -> 201, 250 EGP', r.status === 201 && r.json?.amountEgp === 250 && r.json?.doctorOrder?.doctorName === 'Dr. Ahmed', JSON.stringify(r.json));
+    check('suture removal with order -> 201, 450 EGP', r.status === 201 && r.json?.amountEgp === 450 && r.json?.doctorOrder?.doctorName === 'Dr. Ahmed', JSON.stringify(r.json));
     const bkSuture = r.json?.id;
     r = await bookSvc('catheter_insert');
     check('catheter insertion without doctor order -> 400', r.status === 400, JSON.stringify(r.json));
     r = await bookSvc('catheter_insert', { doctorOrder: order, consentGiven: true });
-    check('catheter insertion with order + consent -> 201, 400 EGP', r.status === 201 && r.json?.amountEgp === 400, JSON.stringify(r.json));
+    check('catheter insertion with order + consent -> 201, 750 EGP', r.status === 201 && r.json?.amountEgp === 750, JSON.stringify(r.json));
     const bkCath = r.json?.id;
     // Register a nursing ASSISTANT, pass the interview, then prove the
     // high-risk gates: radar hides it, accept refuses it (role gate fires
@@ -973,9 +981,10 @@ async function main() {
     check('assistant otp verify 200', al.status === 200 && !!al.json?.accessToken, JSON.stringify(al.json)?.slice(0, 150));
     const asstToken = al.json?.accessToken;
     // v2.1.13 (M19): the server terms record must exist before registering.
-    await req('POST', '/api/me/terms', { token: asstToken, body: { acceptedTerms: true, termsVersion: '1.0' } });
+    await req('POST', '/api/me/terms', { token: asstToken, body: { acceptedTerms: true, termsVersion: '1.1' } });
     r = await req('POST', '/api/providers/register', { token: asstToken, body: { ...TERMS,
       name: 'Test Assistant', role: 'assistant', nationalId: '30304190144441', licenseNo: 'LIC-ASST1',
+      qualification: 'مساعد تمريض', certificates: [{ name: 'BLS' }],
     } });
     check('assistant registered', r.status === 201 && r.json?.role === 'assistant', JSON.stringify(r.json));
     const asstProviderId = r.json?.id;
@@ -1001,7 +1010,7 @@ async function main() {
     r = await req('POST', '/api/admin/providers/prov_demo_pro/tier', { token: adminToken, body: { tier: 'Starter' } });
     check('main provider reset to Starter before high-risk accepts', r.status === 200 && r.json?.tier === 'Starter', JSON.stringify(r.json));
     r = await req('POST', `/api/bookings/${bkCath}/accept`, { token: provToken });
-    check('verified nurse accepts high-risk -> 200, 15%', r.status === 200 && r.json?.status === 'accepted' && r.json?.commissionPct === 15, JSON.stringify(r.json));
+    check('verified nurse accepts high-risk -> 200, 30%', r.status === 200 && r.json?.status === 'accepted' && r.json?.commissionPct === 30, JSON.stringify(r.json));
     // --- 18b. suture/catheter completion + points contract --------------
     const vitalsBody = { bpSystolic: 120, bpDiastolic: 80, pulse: 78, glucose: 110, oxygen: 98, temp: 36.6 };
     r = await req('POST', `/api/bookings/${bkSuture}/accept`, { token: provToken });
@@ -1031,7 +1040,7 @@ async function main() {
     check('NPWT booking without checklist -> 400', r.status === 400, JSON.stringify(r.json));
     r = await req('POST', '/api/npwt/bookings', { token: patientToken2, body: { ...npwtBody, doctorOrder: order,
       safetyChecklist: { foamCountConfirmed: true, bleedingChecked: true, canisterChecked: true, woundPhotoConfirmed: true } } });
-    check('NPWT booking complete -> 201, 5500 EGP, kind npwt', r.status === 201 && r.json?.amountEgp === 5500 && r.json?.kind === 'npwt' && r.json?.serviceCode === 'npwt', JSON.stringify(r.json));
+    check('NPWT booking complete -> 201, 5750 EGP, kind npwt', r.status === 201 && r.json?.amountEgp === 5750 && r.json?.kind === 'npwt' && r.json?.serviceCode === 'npwt', JSON.stringify(r.json));
     const bkNpwt = r.json?.id;
     r = await req('POST', `/api/bookings/${bkNpwt}/accept`, { token: provToken });
     check('verified nurse accepts NPWT -> 200', r.status === 200 && r.json?.status === 'accepted', JSON.stringify(r.json));
@@ -1127,22 +1136,22 @@ async function main() {
     r = await bookStd('enema');
     check('new service enema -> 201, 500 EGP', r.status === 201 && r.json?.amountEgp === 500, JSON.stringify(r.json)?.slice(0, 200));
     r = await bookStd('allergy_test');
-    check('new service allergy_test -> 201, 250 EGP', r.status === 201 && r.json?.amountEgp === 250, JSON.stringify(r.json)?.slice(0, 200));
+    check('new service allergy_test -> 201, 450 EGP', r.status === 201 && r.json?.amountEgp === 450, JSON.stringify(r.json)?.slice(0, 200));
     r = await bookStd('condom_catheter');
-    check('new service condom_catheter -> 201, 300 EGP', r.status === 201 && r.json?.amountEgp === 300, JSON.stringify(r.json)?.slice(0, 200));
+    check('new service condom_catheter -> 201, 500 EGP', r.status === 201 && r.json?.amountEgp === 500, JSON.stringify(r.json)?.slice(0, 200));
     r = await bookStd('culture_sample');
-    check('new service culture_sample -> 201, 400 EGP', r.status === 201 && r.json?.amountEgp === 400, JSON.stringify(r.json)?.slice(0, 200));
+    check('new service culture_sample -> 201, 500 EGP', r.status === 201 && r.json?.amountEgp === 500, JSON.stringify(r.json)?.slice(0, 200));
     r = await bookStd('urine_catheter_sample');
-    check('new service urine_catheter_sample -> 201, 350 EGP', r.status === 201 && r.json?.amountEgp === 350, JSON.stringify(r.json)?.slice(0, 200));
+    check('new service urine_catheter_sample -> 201, 500 EGP', r.status === 201 && r.json?.amountEgp === 500, JSON.stringify(r.json)?.slice(0, 200));
     r = await bookStd('iron_infusion');
     check('iron_infusion without doctor order -> 400', r.status === 400, JSON.stringify(r.json)?.slice(0, 200));
     r = await bookStd('iron_infusion', { doctorOrder: order, consentGiven: true });
-    check('iron_infusion with order + consent -> 201, 400 EGP', r.status === 201 && r.json?.amountEgp === 400, JSON.stringify(r.json)?.slice(0, 200));
+    check('iron_infusion with order + consent -> 201, 500 EGP', r.status === 201 && r.json?.amountEgp === 500, JSON.stringify(r.json)?.slice(0, 200));
     // 21b. triage level emergency rejects even with empty dangerSigns.
     r = await bookStd('standard', { triage: { level: 'emergency', dangerSigns: [] } });
     check('triage level emergency -> 422 emergency_triage', r.status === 422 && r.json?.error === 'emergency_triage', JSON.stringify(r.json)?.slice(0, 200));
     // 21c. physio: registration requires a certificate; then full flow.
-    const physNoCert = await registerProvider('01017171717', 'physio');
+    const physNoCert = await registerProvider('01017171717', 'physio', { certificates: [] });
     check('physio registration without certificate -> 400', physNoCert.regStatus === 400, JSON.stringify(physNoCert.reg)?.slice(0, 200));
     const phys = await registerProvider('01017171717', 'physio', { certificates: [{ name: 'BSc Physiotherapy' }] });
     check('physio registration with certificate -> 201', phys.regStatus === 201, JSON.stringify(phys.reg)?.slice(0, 200));
@@ -1155,7 +1164,7 @@ async function main() {
     r = await req('POST', '/api/admin/providers/prov_demo_pro/tier', { token: adminToken, body: { tier: 'Elite' } });
     check('main provider Elite for radar-gate checks', r.status === 200 && r.json?.tier === 'Elite', JSON.stringify(r.json));
     r = await bookStd('physio_session');
-    check('physio_session booking -> 201, 450 EGP, category physio', r.status === 201 && r.json?.amountEgp === 450 && r.json?.category === 'physio', JSON.stringify(r.json)?.slice(0, 200));
+    check('physio_session booking -> 201, 600 EGP, category physio', r.status === 201 && r.json?.amountEgp === 600 && r.json?.category === 'physio', JSON.stringify(r.json)?.slice(0, 200));
     const bkPhysio = r.json?.id;
     r = await req('GET', '/api/providers/radar', { token: provToken });
     check('nurse radar hides physio-category booking', r.status === 200 && !(r.json?.pending || []).some((b) => b.id === bkPhysio), JSON.stringify((r.json?.pending || []).map((b) => b.serviceCode)));
@@ -1475,7 +1484,7 @@ async function main() {
     check('receipt upload on a cash booking -> 400', r.status === 400, JSON.stringify(r.json)?.slice(0, 200));
     // 22f. terms: intermediary clause in both languages, version stays 1.0.
     r = await req('GET', '/api/terms');
-    check('terms v1.0 carries the intermediary clause (AR + EN)', r.status === 200 && r.json?.version === '1.0' && String(r.json?.textAr || '').includes('وسيط تقني يربط بينهما') && String(r.json?.textEn || '').includes('technical intermediary'), JSON.stringify({ version: r.json?.version }));
+    check('terms v1.1 carries the intermediary clause (AR + EN)', r.status === 200 && r.json?.version === '1.1' && String(r.json?.textAr || '').includes('وسيط تقني يربط بينهما') && String(r.json?.textEn || '').includes('technical intermediary'), JSON.stringify({ version: r.json?.version }));
 
     // --- 23. v2.1.3 coverage: monthly packages + shift prices ----------
     console.log('\n[v2.1.3 coverage]');
@@ -1484,7 +1493,7 @@ async function main() {
     r = await req('GET', '/api/bootstrap');
     const pkgs = r.json?.packages || [];
     const pkgByCode = (c) => pkgs.find((p) => p.code === c);
-    check('bootstrap carries 8 monthly packages (ladder) with exact owner prices', pkgs.length === 8 && pkgByCode('package_assistant_12')?.priceEgp === 8000 && pkgByCode('package_assistant_12')?.originalEgp === 9100 && pkgByCode('package_assistant_24')?.priceEgp === 13700 && pkgByCode('package_assistant_24')?.originalEgp === 15600 && pkgByCode('package_technician_12')?.priceEgp === 12600 && pkgByCode('package_technician_12')?.originalEgp === 14300 && pkgByCode('package_technician_24')?.priceEgp === 21700 && pkgByCode('package_technician_24')?.originalEgp === 24700 && pkgByCode('package_specialist_12')?.priceEgp === 17200 && pkgByCode('package_specialist_12')?.originalEgp === 19500 && pkgByCode('package_specialist_24')?.priceEgp === 28600 && pkgByCode('package_specialist_24')?.originalEgp === 32500 && pkgByCode('package_elderly_mobile')?.priceEgp === 8000 && pkgByCode('package_elderly_mobile')?.originalEgp === 9100 && pkgByCode('package_elderly_bedridden')?.priceEgp === 12600 && pkgByCode('package_elderly_bedridden')?.originalEgp === 14300, JSON.stringify(pkgs));
+    check('bootstrap carries 8 monthly packages (ladder) with exact owner prices', pkgs.length === 8 && pkgByCode('package_assistant_12')?.priceEgp === 8000 && pkgByCode('package_assistant_12')?.originalEgp === 9100 && pkgByCode('package_assistant_24')?.priceEgp === 13700 && pkgByCode('package_assistant_24')?.originalEgp === 15600 && pkgByCode('package_technician_12')?.priceEgp === 12600 && pkgByCode('package_technician_12')?.originalEgp === 14300 && pkgByCode('package_technician_24')?.priceEgp === 21700 && pkgByCode('package_technician_24')?.originalEgp === 24700 && pkgByCode('package_specialist_12')?.priceEgp === 18400 && pkgByCode('package_specialist_12')?.originalEgp === 19500 && pkgByCode('package_specialist_24')?.priceEgp === 28600 && pkgByCode('package_specialist_24')?.originalEgp === 32500 && pkgByCode('package_elderly_mobile')?.priceEgp === 8000 && pkgByCode('package_elderly_mobile')?.originalEgp === 9100 && pkgByCode('package_elderly_bedridden')?.priceEgp === 12600 && pkgByCode('package_elderly_bedridden')?.originalEgp === 14300, JSON.stringify(pkgs));
     check('bootstrap packages carry levels (assistant/technician/specialist) + daily rates', pkgByCode('package_assistant_12')?.level === 'assistant' && pkgByCode('package_assistant_12')?.dailyRateEgp === 350 && pkgByCode('package_technician_12')?.level === 'technician' && pkgByCode('package_technician_12')?.dailyRateEgp === 550 && pkgByCode('package_specialist_24')?.level === 'specialist' && pkgByCode('package_specialist_24')?.dailyRateEgp === 1250 && pkgByCode('package_elderly_mobile')?.level === 'assistant' && pkgByCode('package_elderly_bedridden')?.level === 'technician', JSON.stringify(pkgs.map((p) => ({ code: p.code, level: p.level, daily: p.dailyRateEgp }))));
     check('bootstrap has NO old package codes/prices (package12/16,000/28,000 deleted)', !pkgs.some((p) => p.code === 'package12' || p.code === 'package24') && !pkgs.some((p) => p.priceEgp === 16000 || p.priceEgp === 28000), JSON.stringify(pkgs.map((p) => p.code)));
     check('bootstrap packageConfig: 26+4 days, +25% overtime, premium NOT waived by default', r.json?.packageConfig?.days === 26 && r.json?.packageConfig?.offDays === 4 && r.json?.packageConfig?.overtimePremiumPct === 25 && r.json?.packageConfig?.overtimePremiumWaived === false && Array.isArray(r.json?.packageConfig?.conditions) && r.json?.packageConfig?.conditions.length >= 9 && Array.isArray(r.json?.packageConfig?.needs) && r.json?.packageConfig?.needs.length >= 10, JSON.stringify(r.json?.packageConfig));
@@ -1644,7 +1653,7 @@ async function main() {
     check('admin clears package offer -> 200', r.status === 200 && r.json?.packageOffer?.overtimePremiumWaived === false, JSON.stringify(r.json)?.slice(0, 200));
     // 23m. terms §12 package clause (AR + EN), version stays 1.0.
     r = await req('GET', '/api/terms');
-    check('terms v1.0 carries the monthly-packages clause (AR + EN) with the ladder + elderly treatment rule', r.status === 200 && r.json?.version === '1.0' && String(r.json?.textAr || '').includes('الباقات الشهرية') && String(r.json?.textAr || '').includes('26 يوم رعاية') && String(r.json?.textAr || '').includes('مساعد تمريض') && String(r.json?.textAr || '').includes('أخصائي تمريض') && String(r.json?.textAr || '').includes('8,000') && String(r.json?.textAr || '').includes('علاج المسن') && String(r.json?.textEn || '').includes('Monthly packages') && String(r.json?.textEn || '').includes('nursing assistant') && String(r.json?.textEn || '').includes('treatment/medications'), JSON.stringify({ version: r.json?.version }));
+    check('terms v1.1 carries the monthly-packages clause (AR + EN) with the ladder + elderly treatment rule', r.status === 200 && r.json?.version === '1.1' && String(r.json?.textAr || '').includes('الباقات الشهرية') && String(r.json?.textAr || '').includes('26 يوم رعاية') && String(r.json?.textAr || '').includes('مساعد تمريض') && String(r.json?.textAr || '').includes('أخصائي تمريض') && String(r.json?.textAr || '').includes('8,000') && String(r.json?.textAr || '').includes('علاج المسن') && String(r.json?.textEn || '').includes('Monthly packages') && String(r.json?.textEn || '').includes('nursing assistant') && String(r.json?.textEn || '').includes('treatment/medications'), JSON.stringify({ version: r.json?.version }));
     check('terms carry NO old package prices (16,000 / 28,000 deleted)', r.status === 200 && !String(r.json?.textAr || '').includes('16,000') && !String(r.json?.textAr || '').includes('28,000') && !String(r.json?.textEn || '').includes('16,000') && !String(r.json?.textEn || '').includes('28,000'), JSON.stringify({ version: r.json?.version }));
     // 23n. admin dashboard carries package requests + bookings + offer.
     r = await req('GET', '/api/admin/dashboard', { token: adminToken });
@@ -1662,7 +1671,7 @@ async function main() {
     && pkg24ByCode(bsPkgs, 'package_assistant_24')?.priceEgp === 13700 && pkg24ByCode(bsPkgs, 'package_assistant_24')?.dailyRateEgp === 600
     && pkg24ByCode(bsPkgs, 'package_technician_12')?.priceEgp === 12600 && pkg24ByCode(bsPkgs, 'package_technician_12')?.dailyRateEgp === 550
     && pkg24ByCode(bsPkgs, 'package_technician_24')?.priceEgp === 21700 && pkg24ByCode(bsPkgs, 'package_technician_24')?.dailyRateEgp === 950
-    && pkg24ByCode(bsPkgs, 'package_specialist_12')?.priceEgp === 17200 && pkg24ByCode(bsPkgs, 'package_specialist_12')?.dailyRateEgp === 750
+    && pkg24ByCode(bsPkgs, 'package_specialist_12')?.priceEgp === 18400 && pkg24ByCode(bsPkgs, 'package_specialist_12')?.dailyRateEgp === 750
     && pkg24ByCode(bsPkgs, 'package_specialist_24')?.priceEgp === 28600 && pkg24ByCode(bsPkgs, 'package_specialist_24')?.dailyRateEgp === 1250 && pkg24ByCode(bsPkgs, 'package_specialist_24')?.shiftHours === 24
     && pkg24ByCode(bsPkgs, 'package_elderly_mobile')?.priceEgp === 8000 && pkg24ByCode(bsPkgs, 'package_elderly_mobile')?.level === 'assistant'
     && pkg24ByCode(bsPkgs, 'package_elderly_bedridden')?.priceEgp === 12600 && pkg24ByCode(bsPkgs, 'package_elderly_bedridden')?.level === 'technician', JSON.stringify(bsPkgs.map((p) => `${p.code}:${p.priceEgp}/${p.originalEgp}/${p.level}`)));
@@ -1762,7 +1771,7 @@ async function main() {
     r = await req('GET', '/api/bootstrap');
     check('bootstrap launchOffer defaults inactive', r.json?.launchOffer?.active === false, JSON.stringify(r.json?.launchOffer));
     r = await req('GET', '/api/terms');
-    check('terms v1.0 has launch-offer clause + 500/850 shift prices, no 700 shift price', r.status === 200 && r.json?.version === '1.0' && r.json?.textAr?.includes('عرض شهر الإطلاق') && r.json?.textAr?.includes('12 ساعة 500') && !r.json?.textAr?.includes('12 ساعة 700') && r.json?.textEn?.includes('Launch-month offer'), JSON.stringify(r.json)?.slice(0, 200));
+    check('terms v1.1 has launch price list + 850/1,150 shift prices', r.status === 200 && r.json?.version === '1.1' && r.json?.textAr?.includes('أسعار الإطلاق') && r.json?.textAr?.includes('850 جنيهًا') && r.json?.textAr?.includes('1,150 جنيهًا') && r.json?.textEn?.includes('Launch prices'), JSON.stringify(r.json)?.slice(0, 200));
     // Admin endpoint: auth + validation.
     r = await req('POST', '/api/admin/launch-offer', { token: patientToken2, body: { active: true } });
     check('launch-offer by non-admin -> 403', r.status === 403, JSON.stringify(r.json));
@@ -1799,11 +1808,11 @@ async function main() {
       if (rv.status !== 200 || rv.json?.status !== 'released') return { ok: false, step: 'review', res: rv };
       return { ok: true, id, created: c.json, accepted: a.json, released: rv.json };
     };
-    // Offer OFF: normal shares — Starter 12h provider 425, app 75.
+    // Offer OFF: normal shares — Starter 12h provider 595, app 255 (850 x 30%).
     check('main provider set to Starter (offer OFF baseline)', await setTier('Starter'));
     const off12 = await completeShift('shift12', 2);
     check('offer OFF: 12h shift cycle completes', off12.ok, JSON.stringify(off12.res?.json || off12)?.slice(0, 300));
-    check('offer OFF: 12h shift total 500, provider 425, app 75, no offer lock, no voucher yet', off12.ok && off12.created?.amountEgp === 500 && off12.released?.providerShareEgp === 425 && off12.released?.appShareEgp === 75 && (off12.released?.launchOffer == null) && (off12.released?.voucherDiscountEgp || 0) === 0, JSON.stringify(off12.released)?.slice(0, 300));
+    check('offer OFF: 12h shift total 850, provider 595, app 255, no offer lock, no voucher yet', off12.ok && off12.created?.amountEgp === 850 && off12.released?.providerShareEgp === 595 && off12.released?.appShareEgp === 255 && (off12.released?.launchOffer == null) && (off12.released?.voucherDiscountEgp || 0) === 0, JSON.stringify(off12.released)?.slice(0, 300));
     // Turn the offer ON (until tomorrow).
     const offerUntil = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
     r = await req('POST', '/api/admin/launch-offer', { token: adminToken, body: { active: true, until: offerUntil } });
@@ -1812,37 +1821,39 @@ async function main() {
     check('bootstrap shows launchOffer active', r.json?.launchOffer?.active === true, JSON.stringify(r.json?.launchOffer));
     r = await req('GET', '/api/admin/dashboard', { token: adminToken });
     check('admin dashboard shows launchOffer active', r.json?.launchOffer?.active === true, JSON.stringify(r.json?.launchOffer)?.slice(0, 200));
-    // Offer ON: Starter 12h — patient pays 500, provider 595 (on 700),
-    // app -95, top-up 200. Accept locks the reference + estimated share.
+    // Offer ON: Starter 12h — patient pays 850, provider 595 (on the
+    // 850 reference = launch price, so top-up 0), app 255. Accept locks
+    // the reference + estimated share. (v2.1.14: the launch offer is
+    // superseded — reference equals the launch price, top-up is 0.)
     check('main provider set to Starter (offer ON 12h)', await setTier('Starter'));
     const on12 = await completeShift('shift12', 2);
     check('offer ON: 12h shift cycle completes', on12.ok, JSON.stringify(on12.res?.json || on12)?.slice(0, 300));
-    check('offer ON: 12h shift patient pays 500, provider 595, app -95, top-up 200', on12.ok && on12.created?.amountEgp === 500 && on12.released?.providerShareEgp === 595 && on12.released?.appShareEgp === -95 && on12.released?.launchOfferTopupEgp === 200 && on12.released?.launchOffer?.referenceEgp === 700, JSON.stringify(on12.released)?.slice(0, 300));
-    check('offer ON: accept locks launchOffer reference 700 + estimated share 595', on12.ok && on12.accepted?.launchOffer?.referenceEgp === 700 && on12.accepted?.estimatedProviderShareEgp === 595, JSON.stringify(on12.accepted)?.slice(0, 300));
-    // Offer ON: Starter 24h — patient pays 850, provider 1,020 (on 1,200),
-    // app -170, top-up 350.
+    check('offer ON: 12h shift patient pays 850, provider 595, app 255, top-up 0', on12.ok && on12.created?.amountEgp === 850 && on12.released?.providerShareEgp === 595 && on12.released?.appShareEgp === 255 && on12.released?.launchOfferTopupEgp === 0 && on12.released?.launchOffer?.referenceEgp === 850, JSON.stringify(on12.released)?.slice(0, 300));
+    check('offer ON: accept locks launchOffer reference 850 + estimated share 595', on12.ok && on12.accepted?.launchOffer?.referenceEgp === 850 && on12.accepted?.estimatedProviderShareEgp === 595, JSON.stringify(on12.accepted)?.slice(0, 300));
+    // Offer ON: Starter 24h — patient pays 1,150, provider 805 (on the
+    // 1,150 reference = launch price, top-up 0), app 345.
     check('main provider set to Starter (offer ON 24h)', await setTier('Starter'));
     const on24 = await completeShift('shift24', 2);
     check('offer ON: 24h shift cycle completes', on24.ok, JSON.stringify(on24.res?.json || on24)?.slice(0, 300));
-    check('offer ON: 24h shift patient pays 850, provider 1020, app -170, top-up 350', on24.ok && on24.created?.amountEgp === 850 && on24.released?.providerShareEgp === 1020 && on24.released?.appShareEgp === -170 && on24.released?.launchOfferTopupEgp === 350 && on24.released?.launchOffer?.referenceEgp === 1200, JSON.stringify(on24.released)?.slice(0, 300));
-    // Offer ON: Pro 12h — provider 616 (700 x 0.88), app -116.
+    check('offer ON: 24h shift patient pays 1150, provider 805, app 345, top-up 0', on24.ok && on24.created?.amountEgp === 1150 && on24.released?.providerShareEgp === 805 && on24.released?.appShareEgp === 345 && on24.released?.launchOfferTopupEgp === 0 && on24.released?.launchOffer?.referenceEgp === 1150, JSON.stringify(on24.released)?.slice(0, 300));
+    // Offer ON: Pro 12h — provider 637 (850 − round(850 x 25%) = 850 − 213), app 213.
     check('main provider set to Pro (offer ON 12h)', await setTier('Pro'));
     const onPro = await completeShift('shift12', 2);
-    check('offer ON: Pro 12h provider 616, app -116', onPro.ok && onPro.released?.providerShareEgp === 616 && onPro.released?.appShareEgp === -116 && onPro.released?.launchOffer?.referenceEgp === 700, JSON.stringify(onPro.released)?.slice(0, 300));
-    // Offer ON: Elite 12h — provider 644 (700 x 0.92); this is the
+    check('offer ON: Pro 12h provider 637, app 213', onPro.ok && onPro.released?.providerShareEgp === 637 && onPro.released?.appShareEgp === 213 && onPro.released?.launchOffer?.referenceEgp === 850, JSON.stringify(onPro.released)?.slice(0, 300));
+    // Offer ON: Elite 12h — provider 680 (850 x 0.80); this is the
     // patient's 5th completed visit, so the voucher earned after the 4th
-    // auto-applies: app share -144 - 50 = -194, discount recorded.
+    // auto-applies: app share 170 - 50 = 120, discount recorded.
     check('main provider set to Elite (offer ON 12h)', await setTier('Elite'));
     const onElite = await completeShift('shift12', 2);
-    check('offer ON: Elite 12h provider 644, voucher composes (app -194, discount 50)', onElite.ok && onElite.released?.providerShareEgp === 644 && onElite.released?.appShareEgp === -194 && onElite.released?.voucherDiscountEgp === 50 && onElite.released?.launchOffer?.referenceEgp === 700, JSON.stringify(onElite.released)?.slice(0, 300));
-    // Offer ON: a NON-shift service is untouched (standard visit 250).
+    check('offer ON: Elite 12h provider 680, voucher composes (app 120, discount 50)', onElite.ok && onElite.released?.providerShareEgp === 680 && onElite.released?.appShareEgp === 120 && onElite.released?.voucherDiscountEgp === 50 && onElite.released?.launchOffer?.referenceEgp === 850, JSON.stringify(onElite.released)?.slice(0, 300));
+    // Offer ON: a NON-shift service is untouched (standard visit 450).
     check('main provider set to Elite (offer ON standard visit)', await setTier('Elite'));
     const onStd = await completeVisit(offerToken, 2);
-    check('offer ON: standard visit unaffected (250, provider 230 at Elite 8%, app 20, no offer lock)', onStd.ok && onStd.created?.amountEgp === 250 && onStd.released?.providerShareEgp === 230 && onStd.released?.appShareEgp === 20 && (onStd.released?.launchOffer == null), JSON.stringify(onStd.released)?.slice(0, 300));
-    // Offer ON: an elderly shift is untouched (mobile 600).
+    check('offer ON: standard visit unaffected (450, provider 360 at Elite 20%, app 90, no offer lock)', onStd.ok && onStd.created?.amountEgp === 450 && onStd.released?.providerShareEgp === 360 && onStd.released?.appShareEgp === 90 && (onStd.released?.launchOffer == null), JSON.stringify(onStd.released)?.slice(0, 300));
+    // Offer ON: an elderly shift is untouched (mobile 850).
     check('main provider set to Elite (offer ON elderly shift)', await setTier('Elite'));
     const onEld = await completeShift('elderly_shift_mobile', 2);
-    check('offer ON: elderly shift unaffected (600, provider 552 at Elite 8%, app 48, no offer lock)', onEld.ok && onEld.created?.amountEgp === 600 && onEld.released?.providerShareEgp === 552 && onEld.released?.appShareEgp === 48 && (onEld.released?.launchOffer == null), JSON.stringify(onEld.released)?.slice(0, 300));
+    check('offer ON: elderly shift unaffected (850, provider 680 at Elite 20%, app 170, no offer lock)', onEld.ok && onEld.created?.amountEgp === 850 && onEld.released?.providerShareEgp === 680 && onEld.released?.appShareEgp === 170 && (onEld.released?.launchOffer == null), JSON.stringify(onEld.released)?.slice(0, 300));
     // Turn the offer OFF again: new shifts go back to normal shares.
     r = await req('POST', '/api/admin/launch-offer', { token: adminToken, body: { active: false } });
     check('admin clears launch offer -> inactive', r.status === 200 && r.json?.launchOffer?.active === false, JSON.stringify(r.json));
@@ -1850,11 +1861,11 @@ async function main() {
     check('bootstrap launchOffer inactive after clear', r.json?.launchOffer?.active === false, JSON.stringify(r.json?.launchOffer));
     check('main provider restored to Starter after launch-offer checks', await setTier('Starter'));
     const offAgain = await completeShift('shift12', 2);
-    check('offer OFF again: 12h shift provider 425, app 75', offAgain.ok && offAgain.released?.providerShareEgp === 425 && offAgain.released?.appShareEgp === 75 && (offAgain.released?.launchOffer == null), JSON.stringify(offAgain.released)?.slice(0, 300));
+    check('offer OFF again: 12h shift provider 595, app 255', offAgain.ok && offAgain.released?.providerShareEgp === 595 && offAgain.released?.appShareEgp === 255 && (offAgain.released?.launchOffer == null), JSON.stringify(offAgain.released)?.slice(0, 300));
     // Expired offer stops applying: set a 1.5-second offer, wait it out —
     // bootstrap must show inactive and the next shift takes normal shares.
     // (This is the patient's 9th completed visit, so the voucher earned
-    // after the 8th applies: app share 75 - 50 = 25.)
+    // after the 8th applies: app share 255 - 50 = 205.)
     r = await req('POST', '/api/admin/launch-offer', { token: adminToken, body: { active: true, until: new Date(Date.now() + 1500).toISOString() } });
     check('admin sets 1.5s launch offer -> 200 active', r.status === 200 && r.json?.launchOffer?.active === true, JSON.stringify(r.json));
     await sleep(2000);
@@ -1862,7 +1873,7 @@ async function main() {
     check('expired launch offer stops applying (bootstrap inactive)', r.json?.launchOffer?.active === false, JSON.stringify(r.json?.launchOffer));
     check('main provider set to Starter (after expiry)', await setTier('Starter'));
     const afterExpiry = await completeShift('shift12', 2);
-    check('after expiry: 12h shift provider 425, app 25 (75 - voucher 50), no offer lock', afterExpiry.ok && afterExpiry.released?.providerShareEgp === 425 && afterExpiry.released?.appShareEgp === 25 && afterExpiry.released?.voucherDiscountEgp === 50 && (afterExpiry.released?.launchOffer == null), JSON.stringify(afterExpiry.released)?.slice(0, 300));
+    check('after expiry: 12h shift provider 595, app 205 (255 - voucher 50), no offer lock', afterExpiry.ok && afterExpiry.released?.providerShareEgp === 595 && afterExpiry.released?.appShareEgp === 205 && afterExpiry.released?.voucherDiscountEgp === 50 && (afterExpiry.released?.launchOffer == null), JSON.stringify(afterExpiry.released)?.slice(0, 300));
 
     // --- §26. admin broadcast (v2.1.5) ----------------------------------
     // One message to every user: in-app record + FCM push, never SMS
@@ -2324,9 +2335,9 @@ async function main() {
       const ua = (obj) => run(`__out = updateAvailable(${JSON.stringify(obj)});`);
       check('§28 update: no latestApp -> no update', ua(null) === false);
       check('§28 update: code 0 / empty URL -> no update', ua({ code: 0, apkUrl: '' }) === false);
-      check('§28 update: same code -> no update', ua({ code: 27, apkUrl: 'https://x/app.apk' }) === false);
-      check('§28 update: newer code + URL -> update', ua({ code: 28, apkUrl: 'https://x/app.apk' }) === true);
-      check('§28 update: newer code but no URL -> no update', ua({ code: 28, apkUrl: '' }) === false);
+      check('§28 update: same code -> no update', ua({ code: 28, apkUrl: 'https://x/app.apk' }) === false);
+      check('§28 update: newer code + URL -> update', ua({ code: 29, apkUrl: 'https://x/app.apk' }) === true);
+      check('§28 update: newer code but no URL -> no update', ua({ code: 29, apkUrl: '' }) === false);
       const dc = (obj) => run(`__out = updateDialogConfig(${JSON.stringify(obj)});`);
       check('§28 update dialog: optional update can be postponed', dc({ code: 22, version: '2.1.8', apkUrl: 'https://x', force: false }).hideCancel === false);
       check('§28 update dialog: forced update cannot be postponed', dc({ code: 22, version: '2.1.8', apkUrl: 'https://x', force: true }).hideCancel === true);
@@ -2427,7 +2438,7 @@ async function main() {
     check('§28 terms page shows a prominent scroll-to-accept hint', webJs.includes('termsScrollMust') && webJs.includes('termsScrollHintBox'), 'no prominent terms hint');
     check('§28 last-screen restore is wired (save on navigate, restore at boot)', webJs.includes('saveLastScreen(hash)') && webJs.includes('restoreLastScreen'), 'last-screen restore not wired');
     check('§28 update checker runs after bootstrap on launch', webJs.includes('await loadBootstrap(); checkForAppUpdate();'), 'update check not wired');
-    check('§28 version header is v2.1.13 code 27', webJs.includes('v2.1.13, code 27'), 'header not bumped');
+    check('§28 version header is v2.1.14 code 28', webJs.includes('v2.1.14, code 28'), 'header not bumped');
   }
 
   // --- §29. v2.1.8: password-gated login + push de-automation + responsive layout ---
@@ -2439,7 +2450,7 @@ async function main() {
     check('§29 register with a <6-char password -> 400', r.status === 400, JSON.stringify(r.json));
     r = await req('POST', '/api/auth/register', { xff, body: { phone: '123', password: 'secret1', terms: TERMS } });
     check('§29 register with an invalid phone -> 400', r.status === 400, JSON.stringify(r.json));
-    r = await req('POST', '/api/auth/register', { xff, body: { phone: '01029100001', password: 'secret1', terms: { acceptedTerms: false, termsVersion: '1.0' } } });
+    r = await req('POST', '/api/auth/register', { xff, body: { phone: '01029100001', password: 'secret1', terms: { acceptedTerms: false, termsVersion: '1.1' } } });
     check('§29 register without terms acceptance -> 400', r.status === 400, JSON.stringify(r.json));
     r = await req('POST', '/api/auth/register', { xff, body: { phone: '01029100001', password: 'secret1', terms: TERMS } });
     check('§29 register valid -> 201 + password tokens, no password gate', r.status === 201 && !!r.json?.token && !!r.json?.refreshToken && r.json?.authMethod === 'password' && r.json?.requiresPassword === false, JSON.stringify(r.json));
@@ -2592,8 +2603,8 @@ async function main() {
   // 29f. Version header + responsive layout (360–430px audit).
   {
     const webJs = fs.readFileSync(path.join(__dirname, '..', '..', 'web', 'app.js'), 'utf8');
-    check('§29 version header is v2.1.13 code 27', webJs.includes('v2.1.13, code 27'), 'header not bumped');
-    check('§29 APP_VERSION_CODE is 27 / NAME is 2.1.13', webJs.includes('const APP_VERSION_CODE = 27;') && webJs.includes('const APP_VERSION_NAME = "2.1.13";'), 'version constants not bumped');
+    check('§29 version header is v2.1.14 code 28', webJs.includes('v2.1.14, code 28'), 'header not bumped');
+    check('§29 APP_VERSION_CODE is 27 / NAME is 2.1.13', webJs.includes('const APP_VERSION_CODE = 28;') && webJs.includes('const APP_VERSION_NAME = "2.1.14";'), 'version constants not bumped');
     check('§29 footer shows the installed version in-app', webJs.includes('v${APP_VERSION_NAME} (${APP_VERSION_CODE})'), 'footer has no version');
     const css = fs.readFileSync(path.join(__dirname, '..', '..', 'web', 'style.css'), 'utf8');
     check('§29 CSS: no horizontal page scroll (overflow-x clip safety net)', css.includes('overflow-x: clip'), 'no overflow-x guard');
@@ -2613,10 +2624,10 @@ async function main() {
   {
     const xff = '10.29.9.5';
     const dualPhone = '01029100005';
-    r = await req('POST', '/api/auth/register', { xff, body: { phone: dualPhone, password: 'dualpass1', terms: { acceptedTerms: true, termsVersion: '1.0' } } });
+    r = await req('POST', '/api/auth/register', { xff, body: { phone: dualPhone, password: 'dualpass1', terms: { acceptedTerms: true, termsVersion: '1.1' } } });
     check('§29 dual-role setup: patient registration -> 201', r.status === 201, JSON.stringify(r.json));
     const dualPatientToken = r.json?.accessToken;
-    r = await req('POST', '/api/providers/register', { xff, token: dualPatientToken, body: { ...TERMS, name: 'Dual Role Nurse', providerType: 'nurse', role: 'nurse', nationalId: '30304190100051', licenseNo: 'LIC-DUAL1', certificates: [] } });
+    r = await req('POST', '/api/providers/register', { xff, token: dualPatientToken, body: { ...TERMS, name: 'Dual Role Nurse', providerType: 'nurse', role: 'nurse', nationalId: '30304190100051', licenseNo: 'LIC-DUAL1', qualification: 'دبلوم فني تمريض', certificates: [{ name: 'BLS' }] } });
     check('§29 dual-role setup: same phone registers as a provider -> 201', r.status === 201, JSON.stringify(r.json));
     r = await req('POST', '/api/auth/login-phone', { xff, body: { phone: dualPhone, password: 'dualpass1', role: 'patient' } });
     check('§29 dual-role login as patient returns a PATIENT token', r.status === 200 && r.json?.role === 'patient', JSON.stringify(r.json)?.slice(0, 200));
@@ -2688,7 +2699,7 @@ async function main() {
     check('§30 CSS: option-sheet field + list styles exist', css.includes('.app-select') && css.includes('.opt-item') && css.includes('.opt-search'), 'sheet styles missing');
     check('§30 CSS: large complaint rows exist', css.includes('.opt-list.opt-large .opt-item'), 'large-row styles missing');
     // 30e. Version header.
-    check('§30 version header is v2.1.13 code 27', webJs.includes('v2.1.13, code 27') && webJs.includes('const APP_VERSION_CODE = 27;') && webJs.includes('const APP_VERSION_NAME = "2.1.13";'), 'header not bumped');
+    check('§30 version header is v2.1.14 code 28', webJs.includes('v2.1.14, code 28') && webJs.includes('const APP_VERSION_CODE = 28;') && webJs.includes('const APP_VERSION_NAME = "2.1.14";'), 'header not bumped');
     // 30g. The v2.1.9 interview SyntaxError (found by the zero-defect
     // tap-through): three radios embedded JSON.stringify (double
     // quotes) inside a DOUBLE-quoted inline handler — the attribute
@@ -2761,7 +2772,7 @@ async function main() {
     check('§31 broadcast tab shows accounts/devices/audience', webJs.includes('broadcastAccounts') && webJs.includes('broadcastAudience') && webJs.includes('d.broadcastAccounts'), 'broadcast tab labels missing');
     check('§31 broadcast i18n exists in both languages', webJs.includes('broadcastAccounts: "حسابات مسجلة"') && webJs.includes('broadcastAccounts: "Registered accounts"') && webJs.includes('broadcastAudience: "جمهور البث"') && webJs.includes('broadcastAudience: "Broadcast audience"'), 'broadcast i18n missing');
     // 31d. Version bump.
-    check('§31 app.js header + APP_VERSION_NAME are 2.1.13 / code 27', webJs.includes('v2.1.13, code 27') && webJs.includes('const APP_VERSION_NAME = "2.1.13"'), 'version not bumped');
+    check('§31 app.js header + APP_VERSION_NAME are 2.1.14 / code 28', webJs.includes('v2.1.14, code 28') && webJs.includes('const APP_VERSION_NAME = "2.1.14"'), 'version not bumped');
     // 31e. Dashboard counts: the true audience equals the dry-run users
     // count, and it always includes the registered accounts (the v2.1.9
     // 0/0 bug: broadcastUsers counted only phones with an FCM device, so
@@ -2879,7 +2890,7 @@ async function main() {
     const physioSvcs = (r.json?.services || []).filter((s) => s.category === 'physio');
     check('§33 bootstrap has exactly ONE physio service', physioSvcs.length === 1, `got ${physioSvcs.length}: ${JSON.stringify(physioSvcs.map((s) => s.code))}`);
     const ps = physioSvcs[0] || {};
-    check('§33 physio_session is 450 EGP, standard risk, Arabic name', ps.code === 'physio_session' && ps.price_egp === 450 && ps.price === 450 && ps.riskLevel === 'standard' && ps.name_ar === 'جلسة علاج طبيعي', JSON.stringify(ps));
+    check('§33 physio_session is 600 EGP, standard risk, Arabic name', ps.code === 'physio_session' && ps.price_egp === 600 && ps.price === 600 && ps.riskLevel === 'standard' && ps.name_ar === 'جلسة علاج طبيعي', JSON.stringify(ps));
     check('§33 includes_ar names all 8 areas', typeof ps.includes_ar === 'string' && ps.includes_ar.includes('تأهيل حركي عام') && ps.includes_ar.includes('تأهيل ما بعد الجلطة') && ps.includes_ar.includes('تمارين ما بعد الكسور والعمليات') && ps.includes_ar.includes('علاج طبيعي للصدر') && ps.includes_ar.includes('تمارين توازن ومشي') && ps.includes_ar.includes('تدليك علاجي') && ps.includes_ar.includes('تمارين شد وإطالة') && ps.includes_ar.includes('تأهيل كبار السن'), String(ps.includes_ar)?.slice(0, 200));
     check('§33 includes_en present (post-stroke, therapeutic massage)', typeof ps.includes_en === 'string' && ps.includes_en.includes('post-stroke') && ps.includes_en.includes('therapeutic massage') && ps.includes_en.includes('elderly rehabilitation'), String(ps.includes_en)?.slice(0, 200));
     // 33b. Old physio codes are no longer valid serviceCodes.
@@ -2893,7 +2904,7 @@ async function main() {
     const noComments33 = webJs33.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/.*$/gm, '$1');
     const oldCodes = ['physio_general', 'physio_stroke', 'physio_postfracture', 'physio_chest', 'physio_balance', 'physio_massage', 'physio_stretching', 'physio_elderly'];
     check('§33 no old physio_* codes remain in web/app.js', !oldCodes.some((c) => noComments33.includes(c)), oldCodes.filter((c) => noComments33.includes(c)).join(', '));
-    check('§33 FALLBACK has physio_session at 450 with includes fields', webJs33.includes('id: "physio_session"') && webJs33.includes('price: 450, category: "physio"') && webJs33.includes('includes_ar: "تشمل الجلسة:'), 'FALLBACK physio entry wrong');
+    check('§33 FALLBACK has physio_session at 600 with includes fields', webJs33.includes('id: "physio_session"') && webJs33.includes('price: 600, category: "physio"') && webJs33.includes('includes_ar: "تشمل الجلسة:'), 'FALLBACK physio entry wrong');
     check('§33 i18n has svc_physio_session in both languages', webJs33.includes('svc_physio_session: "جلسة علاج طبيعي"') && webJs33.includes('svc_physio_session: "Physiotherapy session"'), 'name key missing');
     check('§33 serviceIncludes helper reads bootstrap/FALLBACK fields', webJs33.includes('function serviceIncludes(id)') && webJs33.includes('s.includes_ar') && webJs33.includes('s.includes_en'), 'helper missing');
     check('§33 service cards render the includes note under the name', webJs33.includes('${serviceIncludes(s.id) ? `<div class="note">${esc(serviceIncludes(s.id))}</div>` : ""}'), 'card note missing');
@@ -2903,7 +2914,7 @@ async function main() {
     // single session, and no old code survives server-side either.
     const catSrc33 = fs.readFileSync(path.join(__dirname, '..', 'src', 'catalog.js'), 'utf8');
     const evalSrc33 = fs.readFileSync(path.join(__dirname, '..', 'src', 'evaluate.js'), 'utf8');
-    check('§33 catalog has physio_session at 450, no old codes', catSrc33.includes("physio_session: { code: 'physio_session'") && catSrc33.includes('price_egp: 450') && !oldCodes.some((c) => catSrc33.replace(/\/\/.*$/gm, '').includes(c)), 'catalog wrong');
+    check('§33 catalog has physio_session at 600, no old codes', catSrc33.includes("physio_session: { code: 'physio_session'") && catSrc33.includes('price_egp: 600') && !oldCodes.some((c) => catSrc33.replace(/\/\/.*$/gm, '').includes(c)), 'catalog wrong');
     check('§33 evaluate.js physio area maps to physio_session', evalSrc33.includes("serviceCodes: ['physio_session']"), 'evaluate mapping wrong');
   }
 
@@ -2935,7 +2946,7 @@ async function main() {
     check('§34 broadcast form has an in-app clear button', webJs34.includes('onclick="clearBroadcastForm()"') && webJs34.includes('t("broadcastClear")'), 'clear button missing');
     check('§34 broadcastClear i18n exists in both languages', webJs34.includes('broadcastClear: "مسح الرسالة"') && webJs34.includes('broadcastClear: "Clear message"'), 'clear i18n missing');
     check('§34 broadcast title/body text and flow unchanged', webJs34.includes('id="bcTitle"') && webJs34.includes('id="bcBody"') && webJs34.includes('window.sendBroadcast = async function (dryRun)'), 'broadcast form/flow changed');
-    check('§34 version header is v2.1.13 code 27', webJs34.includes('v2.1.13, code 27') && webJs34.includes('const APP_VERSION_CODE = 27;') && webJs34.includes('const APP_VERSION_NAME = "2.1.13";'), 'version not bumped');
+    check('§34 version header is v2.1.14 code 28', webJs34.includes('v2.1.14, code 28') && webJs34.includes('const APP_VERSION_CODE = 28;') && webJs34.includes('const APP_VERSION_NAME = "2.1.14";'), 'version not bumped');
     // 34c. Static: the native guard exists in MainActivity.
     const main34 = fs.readFileSync(path.join(__dirname, '..', '..', 'android', 'android', 'app', 'src', 'main', 'java', 'com', 'shifacare', 'elquseir', 'MainActivity.java'), 'utf8');
     check('§34 MainActivity aborts floating action modes at creation', main34.includes('public ActionMode onWindowStartingActionMode(ActionMode.Callback callback, int type)') && main34.includes('if (type == ActionMode.TYPE_FLOATING)') && main34.includes('return null;'), 'onWindowStartingActionMode guard missing');
@@ -3277,10 +3288,11 @@ async function main() {
       const code = await mockCode(phone);
       const v = await req('POST', '/api/otp/verify', { xff: XFF37B, body: { phone, code } });
       const tok = v.json?.accessToken;
-      await req('POST', '/api/me/terms', { xff: XFF37B, token: tok, body: { acceptedTerms: true, termsVersion: '1.0' } });
+      await req('POST', '/api/me/terms', { xff: XFF37B, token: tok, body: { acceptedTerms: true, termsVersion: '1.1' } });
       const nationalId = `303041901${phone.slice(-4)}1`;
       const reg = await req('POST', '/api/providers/register', { xff: XFF37B, token: tok, body: { ...TERMS,
-        name: `Test ${role}`, providerType: role, role, nationalId, licenseNo: `LIC-${phone.slice(-4)}`, certificates: [],
+        name: `Test ${role}`, providerType: role, role, nationalId, licenseNo: `LIC-${phone.slice(-4)}`,
+        qualification: 'دبلوم فني تمريض', certificates: [{ name: 'BLS' }],
       } });
       const login = await req('POST', '/api/auth/login-phone', { xff: XFF37B, body: { phone, role: 'provider' } });
       return { token: login.json?.accessToken || tok, providerId: login.json?.providerId || reg.json?.id, reg, regStatus: reg.status };
@@ -3301,7 +3313,8 @@ async function main() {
     // 37c. H17/H16: national-ID validation + uniqueness, re-registration
     // after rejection keeps the interview record; admin reopen path.
     const rereg37 = async (nationalId, licenseNo) => req('POST', '/api/providers/register', { token: appB.token, body: { ...TERMS,
-      name: 'Test nurse', providerType: 'nurse', role: 'nurse', nationalId, licenseNo, certificates: [{ name: 'BLS' }],
+      name: 'Test nurse', providerType: 'nurse', role: 'nurse', nationalId, licenseNo,
+      qualification: 'دبلوم فني تمريض', certificates: [{ name: 'BLS' }],
     } });
     r = await rereg37('10304190119191', 'LIC-1919');
     check('§37 re-register with a national ID starting with 1 -> 400', r.status === 400, JSON.stringify(r.json)?.slice(0, 200));
@@ -3321,59 +3334,66 @@ async function main() {
     check('§37 reopening a non-rejected application -> 409', r.status === 409, JSON.stringify(r.json)?.slice(0, 200));
 
     // 37d. B1/B2/M30 + cash-voucher net: 4 cycles earn a voucher, then
-    // #1 (cash 250, complaint rejected -> provider owes the 38 app
-    // share), #2 (cash 350 with the voucher, complaint refunded ->
-    // adjustment 300 = what the patient actually paid, voucher
-    // restored), #3 (cash 350 with the restored voucher, complaint
-    // rejected -> the APP owes the provider 20: voucher 50 minus gross
-    // app share 30), #4 + #5 (8th PAID visit -> second voucher earned).
+    // #1 (cash 450, complaint rejected -> provider owes the 135 app
+    // share), #2 (cash 550 with the voucher, complaint refunded ->
+    // adjustment 500 = what the patient actually paid, voucher
+    // restored), #3 (cash 550 with the restored voucher, complaint
+    // rejected -> provider owes the app 63: cash collected 500 minus
+    // provider share 437), #4 + #5 (8th PAID visit -> second voucher
+    // earned).
+    // NOTE (v2.1.14): at the 450 launch price the voucher earned after
+    // the 4 cycles would auto-apply to #1 (450 >= 300 minimum), so #1
+    // is created with useVoucher:false to keep the voucher for #2 —
+    // the M30 restore test needs #2 to be the voucher visit. The
+    // auto-apply itself is covered in §17d and §38.
     // NOTE (approved points system): appA auto-upgrades Starter -> Pro
-    // at the 5th rated visit (interview 20 + rating 20 = 40 points), so
-    // #1 locks Starter 15% but #2/#3 lock Pro 12% (gross app share on
-    // the 250 service base is 30, not 38). And a REFUNDED visit is not
-    // a paid visit (completedPaidVisits counts released bookings only),
-    // so #2's refund means the 8th paid visit is #5, not #4.
+    // at the 5th rated visit (interview 20 + rating 20 + completeness
+    // 5 = 45 points), so #1 locks Starter 30% but #2/#3 lock Pro 25%
+    // (gross app share on the 450 service base is 113, not 135). And a
+    // REFUNDED visit is not a paid visit (completedPaidVisits counts
+    // released bookings only), so #2's refund means the 8th paid visit
+    // is #5, not #4.
     let cycles37Ok = true; let cycles37Fail = '';
     for (let i = 0; i < 4; i++) {
       const cyc = await cycle37(p37, 2);
       if (!cyc.ok) { cycles37Ok = false; cycles37Fail = `${cyc.step} ${JSON.stringify(cyc.res?.json || cyc.res)}`; break; }
       if (i === 0) {
-        check('§37 cash booking is flagged cash at creation (B1)', cyc.created?.cashCollectedByProvider === true && cyc.created?.amountEgp === 250 && cyc.created?.amountPayableEgp === 250, JSON.stringify(cyc.created)?.slice(0, 300));
-        check('§37 accept locks Starter 15%, estimated share 212 (250 − 38)', cyc.accept?.commissionPct === 15 && cyc.accept?.estimatedProviderShareEgp === 212, JSON.stringify(cyc.accept)?.slice(0, 300));
-        check('§37 cycle release: provider 212, app 38', cyc.released?.providerShareEgp === 212 && cyc.released?.appShareEgp === 38, JSON.stringify(cyc.released)?.slice(0, 300));
+        check('§37 cash booking is flagged cash at creation (B1)', cyc.created?.cashCollectedByProvider === true && cyc.created?.amountEgp === 450 && cyc.created?.amountPayableEgp === 450, JSON.stringify(cyc.created)?.slice(0, 300));
+        check('§37 accept locks Starter 30%, estimated share 315 (450 − 135)', cyc.accept?.commissionPct === 30 && cyc.accept?.estimatedProviderShareEgp === 315, JSON.stringify(cyc.accept)?.slice(0, 300));
+        check('§37 cycle release: provider 315, app 135', cyc.released?.providerShareEgp === 315 && cyc.released?.appShareEgp === 135, JSON.stringify(cyc.released)?.slice(0, 300));
       }
     }
     check('§37 4 voucher-earning cycles complete', cycles37Ok, cycles37Fail.slice(0, 300));
     r = await req('GET', '/api/me/vouchers', { token: p37 });
     const voucher37 = (r.json?.vouchers || [])[0];
     check('§37 after 4 paid visits the patient holds one 50 EGP voucher', r.status === 200 && (r.json?.vouchers || []).length === 1 && voucher37?.amountEgp === 50 && r.json?.completedPaidVisits === 4 && r.json?.vouchersEarned === 1, JSON.stringify(r.json)?.slice(0, 300));
-    const c1 = await cycle37(p37, 2);
-    check('§37 #1 cash 250 cycle completes', c1.ok, c1.ok ? '' : `${c1.step} ${JSON.stringify(c1.res?.json || c1.res)}`.slice(0, 300));
+    const c1 = await cycle37(p37, 2, { useVoucher: false });
+    check('§37 #1 cash 450 cycle completes (useVoucher:false — voucher saved for #2)', c1.ok, c1.ok ? '' : `${c1.step} ${JSON.stringify(c1.res?.json || c1.res)}`.slice(0, 300));
     const rc1 = await complain37(c1.id, 'rejected');
     check('§37 #1 complaint rejected -> settleable at once', rc1.ok && rc1.res?.json?.booking?.complaintStatus === 'rejected', JSON.stringify(rc1.res?.json)?.slice(0, 300));
     const w1 = await walletEntry37(c1.id);
-    check('§37 #1 wallet: provider owes the app 38 (cash app share)', w1?.direction === 'provider_owes_app' && w1?.amountEgp === 38, JSON.stringify(w1));
+    check('§37 #1 wallet: provider owes the app 135 (cash app share)', w1?.direction === 'provider_owes_app' && w1?.amountEgp === 135, JSON.stringify(w1));
     const c2 = await cycle37(p37, 8);
-    check('§37 #2 cash 350 cycle completes, voucher applied (payable 300)', c2.ok && c2.created?.amountEgp === 350 && c2.created?.amountPayableEgp === 300 && c2.created?.voucherDiscountEgp === 50, JSON.stringify(c2.created)?.slice(0, 300));
-    check('§37 #2 release: provider 320 on the full price, app 0 (voucher eats the 30)', c2.released?.providerShareEgp === 320 && c2.released?.appShareEgp === 0, JSON.stringify(c2.released)?.slice(0, 300));
+    check('§37 #2 cash 550 cycle completes, voucher applied (payable 500)', c2.ok && c2.created?.amountEgp === 550 && c2.created?.amountPayableEgp === 500 && c2.created?.voucherDiscountEgp === 50, JSON.stringify(c2.created)?.slice(0, 300));
+    check('§37 #2 release: provider 437 on the full price, app 63 (gross 113 − voucher 50)', c2.released?.providerShareEgp === 437 && c2.released?.appShareEgp === 63, JSON.stringify(c2.released)?.slice(0, 300));
     const rc2 = await complain37(c2.id, 'accepted_refund');
-    check('§37 #2 complaint accepted -> refunded 300 (what the patient paid)', rc2.ok && rc2.res?.json?.booking?.status === 'refunded' && rc2.res?.json?.booking?.refundEgp === 300, JSON.stringify(rc2.res?.json)?.slice(0, 300));
+    check('§37 #2 complaint accepted -> refunded 500 (what the patient paid)', rc2.ok && rc2.res?.json?.booking?.status === 'refunded' && rc2.res?.json?.booking?.refundEgp === 500, JSON.stringify(rc2.res?.json)?.slice(0, 300));
     const adj37 = (await audit37()).find((a) => a.action === 'settlement.adjustment_created' && a.details?.bookingId === c2.id);
-    check('§37 #2 reversing adjustment: refund 300 (not 350), cash, provider 320 / app 0', !!adj37 && adj37.details?.refundEgp === 300 && adj37.details?.cash === true && adj37.details?.providerShareEgp === 320 && adj37.details?.appShareEgp === 0, JSON.stringify(adj37?.details));
+    check('§37 #2 reversing adjustment: refund 500 (not 550), cash, provider 437 / app 63', !!adj37 && adj37.details?.refundEgp === 500 && adj37.details?.cash === true && adj37.details?.providerShareEgp === 437 && adj37.details?.appShareEgp === 63, JSON.stringify(adj37?.details));
     r = await req('GET', '/api/me/vouchers', { token: p37 });
     check('§37 #2 refund restores the voucher to active (M30)', r.status === 200 && (r.json?.vouchers || []).length === 1 && (r.json?.vouchers || [])[0]?.id === voucher37?.id && (r.json?.vouchers || [])[0]?.usedBookingId == null, JSON.stringify(r.json)?.slice(0, 300));
     const w2 = await walletEntry37(c2.id);
     check('§37 #2 wallet: refunded, nothing to settle', w2?.direction === 'refunded' && w2?.amountEgp === 0, JSON.stringify(w2));
     const c3 = await cycle37(p37, 8);
-    check('§37 #3 cash 350 cycle completes with the restored voucher (payable 300)', c3.ok && c3.created?.amountPayableEgp === 300 && c3.created?.voucherDiscountEgp === 50, JSON.stringify(c3.created)?.slice(0, 300));
+    check('§37 #3 cash 550 cycle completes with the restored voucher (payable 500)', c3.ok && c3.created?.amountPayableEgp === 500 && c3.created?.voucherDiscountEgp === 50, JSON.stringify(c3.created)?.slice(0, 300));
     const rc3 = await complain37(c3.id, 'rejected');
     check('§37 #3 complaint rejected -> settleable at once', rc3.ok && rc3.res?.json?.booking?.complaintStatus === 'rejected', JSON.stringify(rc3.res?.json)?.slice(0, 300));
     const w3 = await walletEntry37(c3.id);
-    check('§37 #3 wallet: the APP owes the provider 20 (voucher 50 − gross app share 30)', w3?.direction === 'app_owes_provider' && w3?.amountEgp === 20, JSON.stringify(w3));
+    check('§37 #3 wallet: provider owes the app 63 (cash 500 collected − provider share 437)', w3?.direction === 'provider_owes_app' && w3?.amountEgp === 63, JSON.stringify(w3));
     const c4 = await cycle37(p37, 2);
-    check('§37 #4 cash 250 cycle completes (7th paid visit — #2 was refunded)', c4.ok, c4.ok ? '' : `${c4.step} ${JSON.stringify(c4.res?.json || c4.res)}`.slice(0, 300));
+    check('§37 #4 cash 450 cycle completes (7th paid visit — #2 was refunded)', c4.ok, c4.ok ? '' : `${c4.step} ${JSON.stringify(c4.res?.json || c4.res)}`.slice(0, 300));
     const c5 = await cycle37(p37, 2);
-    check('§37 #5 cash 250 cycle completes (8th paid visit)', c5.ok, c5.ok ? '' : `${c5.step} ${JSON.stringify(c5.res?.json || c5.res)}`.slice(0, 300));
+    check('§37 #5 cash 450 cycle completes (8th paid visit)', c5.ok, c5.ok ? '' : `${c5.step} ${JSON.stringify(c5.res?.json || c5.res)}`.slice(0, 300));
     r = await req('GET', '/api/me/vouchers', { token: p37 });
     check('§37 after 8 paid visits a second voucher is earned', r.status === 200 && (r.json?.vouchers || []).length === 1 && r.json?.completedPaidVisits === 8 && r.json?.vouchersEarned === 2, JSON.stringify(r.json)?.slice(0, 300));
 
@@ -3388,7 +3408,7 @@ async function main() {
     // the admin's in-app notifications; M24: SOS resolve + open filter.
     r = await req('POST', '/api/bookings', { token: p37, body: { ...TERMS,
       patientName: 'SOS37', serviceCode: 'standard', paymentMethod: 'cash_receipt',
-      distanceKm: 2, respectCharterAccepted: true, triage: { dangerSigns: [] },
+      distanceKm: 2, respectCharterAccepted: true, triage: { dangerSigns: [] }, useVoucher: false, // v2.1.14: keep the 2nd voucher for the §37h check (450 >= 300 would auto-apply it)
     } });
     check('§37 SOS test booking created', r.status === 201, JSON.stringify(r.json)?.slice(0, 200));
     const bkSos37 = r.json?.id;
@@ -3422,7 +3442,7 @@ async function main() {
     // 37g. B4: a rejected receipt blocks acceptance.
     r = await req('POST', '/api/bookings', { token: p37, body: { ...TERMS,
       patientName: 'Receipt37', serviceCode: 'standard', paymentMethod: 'instapay',
-      distanceKm: 2, respectCharterAccepted: true, triage: { dangerSigns: [] }, receiptImage: RECEIPT_JPEG,
+      distanceKm: 2, respectCharterAccepted: true, triage: { dangerSigns: [] }, receiptImage: RECEIPT_JPEG, useVoucher: false, // v2.1.14: keep the 2nd voucher for the §37h check
     } });
     check('§37 instapay booking with receipt created (pending)', r.status === 201 && r.json?.receipt?.status === 'pending', JSON.stringify(r.json)?.slice(0, 300));
     const bkRec37 = r.json?.id;
@@ -3443,7 +3463,7 @@ async function main() {
       patientName: 'NoVoucher37', serviceCode: 'standard', paymentMethod: 'cash_receipt',
       distanceKm: 8, respectCharterAccepted: true, triage: { dangerSigns: [] }, useVoucher: false,
     } });
-    check('§37 useVoucher=false: 350 booking pays the full 350, no discount', r.status === 201 && r.json?.amountEgp === 350 && r.json?.amountPayableEgp === 350 && (r.json?.voucherDiscountEgp || 0) === 0, JSON.stringify(r.json)?.slice(0, 300));
+    check('§37 useVoucher=false: 550 booking pays the full 550, no discount', r.status === 201 && r.json?.amountEgp === 550 && r.json?.amountPayableEgp === 550 && (r.json?.voucherDiscountEgp || 0) === 0, JSON.stringify(r.json)?.slice(0, 300));
     const bkNv37 = r.json?.id;
     r = await req('GET', '/api/me/vouchers', { token: p37 });
     check('§37 useVoucher=false leaves the voucher active for later', (r.json?.vouchers || []).length === 1, JSON.stringify(r.json)?.slice(0, 200));
@@ -3451,20 +3471,20 @@ async function main() {
     check('§37 the useVoucher=false booking cancels while held -> 200', r.status === 200 && r.json?.status === 'cancelled', JSON.stringify(r.json)?.slice(0, 200));
 
     // 37i. L17: NPWT split; M33: distance is a pass-through (dressing
-    // 275 + fee 100 = 375, commission 12% of 275 = 33 — appA is Pro by
-    // now, see §37d — provider 342).
+    // 500 + fee 100 = 600, commission 25% of 500 = 125 — appA is Pro by
+    // now, see §37d — provider 475).
     // M25/B2 gate: admin-cancel of a pre-visit CASH booking refunds 0
     // and creates no reversing adjustment (no cash was collected yet).
     r = await req('POST', '/api/npwt/calculate', { token: p37, body: { days: 14, kitPrice: 300 } });
-    check('§37 NPWT 14d split: total 5500 = service 3000 + equipment 2500', r.status === 200 && r.json?.totalEgp === 5500 && r.json?.serviceEgp === 3000 && r.json?.equipmentEgp === 2500, JSON.stringify(r.json)?.slice(0, 300));
+    check('§37 NPWT 14d split: total 5750 = service 3250 + equipment 2500', r.status === 200 && r.json?.totalEgp === 5750 && r.json?.serviceEgp === 3250 && r.json?.equipmentEgp === 2500, JSON.stringify(r.json)?.slice(0, 300));
     r = await req('POST', '/api/bookings', { token: p37, body: { ...TERMS,
       patientName: 'Dress37', serviceCode: 'dressing', paymentMethod: 'cash_receipt',
       distanceKm: 8, respectCharterAccepted: true, triage: { dangerSigns: [] },
     } });
-    check('§37 dressing booking at 8km created (275 + 100 fee = 375)', r.status === 201 && r.json?.amountEgp === 375, JSON.stringify(r.json)?.slice(0, 300));
+    check('§37 dressing booking at 8km created (500 + 100 fee = 600)', r.status === 201 && r.json?.amountEgp === 600, JSON.stringify(r.json)?.slice(0, 300));
     const bkDr37 = r.json?.id;
     r = await req('POST', `/api/bookings/${bkDr37}/accept`, { token: appA.token });
-    check('§37 dressing accept: commission on the 275 service only -> provider 342', r.status === 200 && r.json?.commissionPct === 12 && r.json?.estimatedProviderShareEgp === 342, JSON.stringify(r.json)?.slice(0, 300));
+    check('§37 dressing accept: commission on the 500 service only -> provider 475', r.status === 200 && r.json?.commissionPct === 25 && r.json?.estimatedProviderShareEgp === 475, JSON.stringify(r.json)?.slice(0, 300));
     r = await req('POST', `/api/admin/bookings/${bkDr37}/cancel`, { token: adminToken, body: { reason: '§37 test cancel' } });
     check('§37 admin cancels a pre-visit cash booking -> refund 0 (nothing was paid)', r.status === 200 && r.json?.status === 'cancelled' && r.json?.refundEgp === 0, JSON.stringify(r.json)?.slice(0, 300));
     const adjDr37 = (await audit37()).find((a) => a.action === 'settlement.adjustment_created' && a.details?.bookingId === bkDr37);
@@ -3525,20 +3545,20 @@ async function main() {
     const suspAudit37 = (await audit37()).find((a) => a.action === 'admin.suspension_expired' && a.details?.providerId === appA.providerId);
     check('§37 the expiry is audited (admin.suspension_expired)', !!suspAudit37, JSON.stringify(suspAudit37?.details || null));
 
-    // 37m. B1/B2 settlement: one record for appA — provider owes 38
-    // (#1) + 300 (#2 refund) = 338, app owes 20 (#3 voucher net),
-    // 2 settleable cases, 6 held (4 × 38 at 15% + #4/#5 × 30 at 12%)
-    // = 212, no bonus. M31/L19:
+    // 37m. B1/B2 settlement: one record for appA — provider owes 135
+    // (#1) + 500 (#2 refund) + 63 (#3 cash net) = 698, app owes 0,
+    // 2 settleable cases, 6 held (4 × 135 at 30% + #4/#5 × 113 at
+    // 25%) = 766, no bonus. M31/L19:
     // mark-paid sets the paid fields (and only there do bonus flags
     // move — verified on redProv's 500-bonus settlement).
     r = await req('POST', '/api/jobs/sweep', { token: adminToken });
     check('§37 sweep runs', r.status === 200 && r.json?.ok === true, JSON.stringify(r.json)?.slice(0, 300));
     r = await req('GET', `/api/admin/settlements?providerId=${appA.providerId}`, { token: adminToken });
     const stl37 = (r.json?.settlements || [])[0];
-    check('§37 settlement for appA: provider owes 338, app owes 20, 2 cases, hold 212, no bonus, unpaid',
-      !!stl37 && stl37.totals.providerOwesAppEgp === 338 && stl37.totals.appOwesProviderEgp === 20
-      && stl37.totals.releasedCases === 2 && stl37.totals.complaintHoldEgp === 212
-      && stl37.totals.volumeBonusEgp === 0 && stl37.totals.cashAppShareEgp === 38
+    check('§37 settlement for appA: provider owes 698, app owes 0, 2 cases, hold 766, no bonus, unpaid',
+      !!stl37 && stl37.totals.providerOwesAppEgp === 698 && stl37.totals.appOwesProviderEgp === 0
+      && stl37.totals.releasedCases === 2 && stl37.totals.complaintHoldEgp === 766
+      && stl37.totals.volumeBonusEgp === 0 && stl37.totals.cashAppShareEgp === 198
       && stl37.paid === false && stl37.paidAt == null, JSON.stringify(stl37?.totals));
     await req('POST', '/api/jobs/sweep', { token: adminToken });
     r = await req('GET', `/api/admin/settlements?providerId=${appA.providerId}`, { token: adminToken });
@@ -3567,6 +3587,358 @@ async function main() {
     check('§37 B3: packageRefundRemaining skips days under packageReviewRequired', refundFn37.includes('packageReviewRequired'), refundFn37.slice(0, 200));
     const notifyJs37 = fs.readFileSync(path.join(__dirname, '..', 'src', 'notify.js'), 'utf8');
     check('§37 L1: devices store lastSentAt and prune after 60 days without a send', notifyJs37.includes('lastSentAt') && notifyJs37.includes('DEVICE_INACTIVE_MS') && notifyJs37.includes('activeDeviceCount'), 'device activity tracking missing');
+  }
+
+  // --- §39. v2.1.14 (11 items: prices + stepped commission, bag,
+  // first-visit + referral offers, ATS CV + re-evaluation, city
+  // switcher) ---------------------------------------------------------
+  {
+    console.log('\n[§39 v2.1.14]');
+    const XFF39 = '10.39.0.39';
+    const otpUser39 = async (phone) => {
+      await req('POST', '/api/otp/request', { xff: XFF39, body: { phone, channel: 'whatsapp' } });
+      const code = await mockCode(phone);
+      const v = await req('POST', '/api/otp/verify', { xff: XFF39, body: { phone, code } });
+      await req('POST', '/api/me/terms', { xff: XFF39, token: v.json?.accessToken, body: { acceptedTerms: true, termsVersion: '1.1' } });
+      return { token: v.json?.accessToken, phone };
+    };
+    const patientPw39 = async (phone, extraBody = {}) => {
+      const reg = await req('POST', '/api/auth/register', { xff: XFF39, body: { phone, password: 'secret1', terms: TERMS, ...extraBody } });
+      const login = await req('POST', '/api/auth/login-phone', { xff: XFF39, body: { phone, password: 'secret1' } });
+      return { token: login.json?.accessToken || reg.json?.accessToken, reg, phone };
+    };
+    const verify39 = async (prov, role = 'nurse') => {
+      const iv = await answerInterview(prov.token, 'all-correct');
+      const passed = iv.submit?.status === 200 && iv.submit?.json?.status === 'passed';
+      const ver = await req('POST', `/api/admin/providers/${prov.providerId}/verify`, { token: adminToken, body: { role } });
+      return { passed, verified: ver.status === 200 && ver.json?.status === 'verified', ver };
+    };
+    const book39 = async (patientToken, serviceCode, extra = {}) => req('POST', '/api/bookings', { token: patientToken, body: { ...TERMS,
+      patientName: 'Test Patient', serviceCode, paymentMethod: 'cash_receipt',
+      distanceKm: 3, respectCharterAccepted: true, triage: { dangerSigns: [] }, useVoucher: false, ...extra } });
+    const release39 = async (patientToken, providerToken, bookingId) => {
+      let rr = await req('POST', `/api/bookings/${bookingId}/accept`, { token: providerToken });
+      if (rr.status !== 200) return { released: false, step: 'accept', rr };
+      rr = await req('POST', `/api/bookings/${bookingId}/complete-provider`, { token: providerToken });
+      if (rr.status === 409) {
+        await req('POST', `/api/bookings/${bookingId}/vitals`, { token: providerToken, body: { bpSystolic: 120, bpDiastolic: 80, pulse: 78, glucose: 110, oxygen: 98, temp: 36.6 } });
+        rr = await req('POST', `/api/bookings/${bookingId}/complete-provider`, { token: providerToken });
+      }
+      if (rr.status !== 200) return { released: false, step: 'complete', rr };
+      rr = await req('POST', `/api/bookings/${bookingId}/confirm-patient`, { token: patientToken });
+      if (rr.status !== 200) return { released: false, step: 'confirm', rr };
+      rr = await req('POST', `/api/bookings/${bookingId}/review`, { token: patientToken, body: { rating: 5, comment: 'Great, professional nurse.', circumventionReported: false } });
+      return { released: rr.status === 200 && rr.json?.status === 'released', review: rr };
+    };
+    const me39 = async (token) => (await req('GET', '/api/providers/me', { token })).json;
+
+    // 39a. Launch prices + commission schedule + cities (bootstrap).
+    r = await req('GET', '/api/bootstrap');
+    const svc39 = (code) => (r.json?.services || []).find((s) => s.code === code);
+    check('§39 bootstrap catheter_insert 750 (silicone provider-supplies launch price)', svc39('catheter_insert')?.price_egp === 750, JSON.stringify(svc39('catheter_insert')));
+    check('§39 bootstrap stoma_care 600, condom_catheter 500', svc39('stoma_care')?.price_egp === 600 && svc39('condom_catheter')?.price_egp === 500);
+    check('§39 bootstrap dressing_2 600, dressing_3 700, package7 2750', svc39('dressing_2')?.price_egp === 600 && svc39('dressing_3')?.price_egp === 700 && svc39('package7')?.price_egp === 2750);
+    check('§39 bootstrap postop 800, gp 750, specialist 1200, physio 600, shifts 850/1150', svc39('postop')?.price_egp === 800 && svc39('gp')?.price_egp === 750 && svc39('specialist')?.price_egp === 1200 && svc39('physio_session')?.price_egp === 600 && svc39('shift12')?.price_egp === 850 && svc39('shift24')?.price_egp === 1150);
+    check('§39 bootstrap has 36 services (dressing_2 + dressing_3 added)', (r.json?.services || []).length === 36, String((r.json?.services || []).length));
+    check('§39 EVERY bootstrap service price is a multiple of 50 (no odd change)', (r.json?.services || []).every((s) => s.price_egp % 50 === 0), JSON.stringify((r.json?.services || []).filter((s) => s.price_egp % 50 !== 0)));
+    check('§39 bootstrap assistantTiers all 450', Array.isArray(r.json?.assistantTiers) && r.json.assistantTiers.length === 4 && r.json.assistantTiers.every((t) => t.price === 450), JSON.stringify(r.json?.assistantTiers));
+    check('§39 bootstrap commission: band 0 launch, rates 30/25/20, 5-band schedule', r.json?.commission?.index === 0 && r.json?.commission?.rates?.Starter === 30 && r.json?.commission?.rates?.Pro === 25 && r.json?.commission?.rates?.Elite === 20 && (r.json?.commission?.schedule || []).length === 5 && JSON.stringify((r.json?.commission?.schedule || []).map((b) => b.minVolume)) === '[0,150,200,300,400]', JSON.stringify(r.json?.commission));
+    check('§39 bootstrap cities: Quseir live (123 + 0653334982), Hurghada coming soon (123 + 0653544364)', Array.isArray(r.json?.cities) && r.json.cities.length === 2
+      && r.json.cities[0].id === 'el-quseir' && r.json.cities[0].available === true && JSON.stringify(r.json.cities[0].ambulance.map((a) => a.number)) === '["123","0653334982"]'
+      && r.json.cities[1].id === 'hurghada' && r.json.cities[1].available === false && r.json.cities[1].comingSoon === true && r.json.cities[1].ambulance.map((a) => a.number).join(',') === '123,0653544364,0653544361', JSON.stringify(r.json?.cities));
+    check('§39 priceForPhase: standard@2=400, gp@4=600, postop@3=700, dressing_3@1=700, npwt@4=550, assistant@3=350', priceForPhase('standard', 2) === 400 && priceForPhase('gp', 4) === 600 && priceForPhase('postop', 3) === 700 && priceForPhase('dressing_3', 1) === 700 && priceForPhase('npwt', 4) === 550 && priceForPhase('assistant', 3) === 350 && priceForPhase('dressing', 0) === 500);
+
+    // 39b. Commission locks: accept locks 30% Starter; review with
+    // zero volume steps nothing; dashboard shows next band at 150.
+    const commProv39 = await registerProvider('01039000008', 'nurse', { xff: XFF39 });
+    check('§39 commission provider registered', commProv39.regStatus === 201, JSON.stringify(commProv39.reg));
+    const commVer39 = await verify39(commProv39);
+    check('§39 commission provider interview passed + admin verified', commVer39.passed && commVer39.verified, JSON.stringify(commVer39.ver));
+    const commPat39 = await otpUser39('01039000014');
+    r = await book39(commPat39.token, 'standard');
+    check('§39 standard booking created at 450', r.status === 201 && r.json?.amountEgp === 450, JSON.stringify(r.json));
+    const commBk39 = r.json?.id;
+    r = await req('POST', `/api/bookings/${commBk39}/accept`, { token: commProv39.token });
+    check('§39 accept locks Starter 30% (launch band), provider share 315', r.status === 200 && r.json?.commissionPct === 30 && r.json?.estimatedProviderShareEgp === 315, JSON.stringify(r.json));
+    r = await req('POST', '/api/admin/commission/review', { token: adminToken, body: {} });
+    check('§39 admin commission review with zero volume: no step, band 0', r.status === 200 && r.json?.review?.stepped === false && r.json?.review?.qualifiedBand === 0 && r.json?.commission?.index === 0, JSON.stringify(r.json?.review));
+    r = await req('GET', '/api/admin/dashboard', { token: adminToken });
+    check('§39 dashboard commission: band 0, next band at 150 visits', r.status === 200 && r.json?.commission?.index === 0 && r.json?.commission?.nextBand?.minVolume === 150 && r.json?.commission?.nextBand?.rates?.Starter === 28, JSON.stringify(r.json?.commission));
+    const routesJs39 = fs.readFileSync(path.join(__dirname, '..', 'src', 'routes.js'), 'utf8');
+    check('§39 package accept uses the fixed 15/12/8 package rate (not the stepped rate)', routesJs39.includes('packageCommissionPct(') && routesJs39.includes('fixed steady rate'), 'packageCommissionPct missing');
+
+    // 39c. First-visit offer: 20% capped at 50, provider paid on the
+    // FULL price; second booking gets nothing; OFF means nothing.
+    r = await req('POST', '/api/admin/first-visit-offer', { token: adminToken, body: { active: true } });
+    check('§39 first-visit offer toggled ON', r.status === 200 && r.json?.firstVisitOffer?.active === true, JSON.stringify(r.json));
+    r = await req('GET', '/api/bootstrap');
+    check('§39 bootstrap shows first-visit offer active (20%, cap 50)', r.json?.offers?.firstVisit?.active === true && r.json?.offers?.firstVisit?.discountPct === 20 && r.json?.offers?.firstVisit?.capEgp === 50, JSON.stringify(r.json?.offers));
+    const fvPat39 = await otpUser39('01039000001');
+    r = await book39(fvPat39.token, 'standard');
+    check('§39 new patient first booking: discount 50, payable 400', r.status === 201 && r.json?.firstVisitDiscountEgp === 50 && r.json?.amountPayableEgp === 400, JSON.stringify(r.json));
+    const fvBk39 = r.json?.id;
+    const fvRel39 = await release39(fvPat39.token, commProv39.token, fvBk39);
+    check('§39 discounted booking releases: provider 315 (full price), app 85', fvRel39.released && fvRel39.review?.json?.providerShareEgp === 315 && fvRel39.review?.json?.appShareEgp === 85, JSON.stringify(fvRel39.review?.json));
+    r = await book39(fvPat39.token, 'standard');
+    check('§39 same patient second booking: no discount, payable 450', r.status === 201 && (r.json?.firstVisitDiscountEgp || 0) === 0 && r.json?.amountPayableEgp === 450, JSON.stringify(r.json));
+    r = await req('POST', '/api/admin/first-visit-offer', { token: adminToken, body: { active: false } });
+    check('§39 first-visit offer toggled OFF', r.status === 200 && r.json?.firstVisitOffer?.active === false, JSON.stringify(r.json));
+    const fvPat2_39 = await otpUser39('01039000003');
+    r = await book39(fvPat2_39.token, 'standard');
+    check('§39 offer OFF: brand-new patient gets no discount', r.status === 201 && (r.json?.firstVisitDiscountEgp || 0) === 0 && r.json?.amountPayableEgp === 450, JSON.stringify(r.json));
+
+    // 39d. Referral 50+50: both sides get one 50 EGP credit on the
+    // referred patient's FIRST released booking; never a second one.
+    r = await req('POST', '/api/admin/referral-offer', { token: adminToken, body: { active: true } });
+    check('§39 referral offer toggled ON', r.status === 200 && r.json?.referralOffer?.active === true, JSON.stringify(r.json));
+    const refA39 = await patientPw39('01039000004');
+    r = await req('GET', '/api/me/referral', { token: refA39.token });
+    const refCode39 = r.json?.referralCode;
+    check('§39 referrer has a 6-char referral code', r.status === 200 && /^[0-9A-F]{6}$/.test(refCode39 || ''), JSON.stringify(r.json));
+    const refB39 = await patientPw39('01039000005', { referralCode: refCode39 });
+    check('§39 referred patient registered with the code', refB39.reg?.status === 201, JSON.stringify(refB39.reg));
+    r = await req('GET', '/api/me/referral', { token: refB39.token });
+    check('§39 referred patient record shows referredBy = referrer phone', r.status === 200 && r.json?.referredBy === '01039000004', JSON.stringify(r.json));
+    r = await book39(refB39.token, 'standard');
+    const refBk39 = r.json?.id;
+    const refRel39 = await release39(refB39.token, commProv39.token, refBk39);
+    check('§39 referred patient first booking released', refRel39.released, JSON.stringify(refRel39));
+    const vouchCount39 = async (token) => { const vv = await req('GET', '/api/me/vouchers', { token }); return (vv.json?.vouchers || []).filter((v) => v.kind === 'referral'); };
+    const refVA39 = await vouchCount39(refA39.token);
+    const refVB39 = await vouchCount39(refB39.token);
+    check('§39 referrer gets exactly one 50 EGP referral voucher', refVA39.length === 1 && refVA39[0].amountEgp === 50, JSON.stringify(refVA39));
+    check('§39 referred patient gets exactly one 50 EGP referral voucher', refVB39.length === 1 && refVB39[0].amountEgp === 50, JSON.stringify(refVB39));
+    check('§39 no loyalty voucher was issued for 1 completed visit (needs 4)', (await req('GET', '/api/me/vouchers', { token: refB39.token })).json?.vouchersEarned === 0);
+    r = await book39(refB39.token, 'standard');
+    const refRel2_39 = await release39(refB39.token, commProv39.token, r.json?.id);
+    check('§39 referred patient second booking released', refRel2_39.released, JSON.stringify(refRel2_39));
+    check('§39 second release issues NO second referral voucher (once per referral)', (await vouchCount39(refA39.token)).length === 1 && (await vouchCount39(refB39.token)).length === 1);
+    r = await req('POST', '/api/admin/referral-offer', { token: adminToken, body: { active: false } });
+    check('§39 referral offer toggled OFF', r.status === 200 && r.json?.referralOffer?.active === false, JSON.stringify(r.json));
+
+    // 39e. ATS gates: missing qualification -> 400; missing
+    // certificate -> 400; both present -> 201 with gates passed.
+    const atsPhone39 = '01039000006';
+    await req('POST', '/api/otp/request', { xff: XFF39, body: { phone: atsPhone39, channel: 'whatsapp' } });
+    const atsCode39 = await mockCode(atsPhone39);
+    const atsV39 = await req('POST', '/api/otp/verify', { xff: XFF39, body: { phone: atsPhone39, code: atsCode39 } });
+    const atsTok39 = atsV39.json?.accessToken;
+    await req('POST', '/api/me/terms', { xff: XFF39, token: atsTok39, body: { acceptedTerms: true, termsVersion: '1.1' } });
+    const atsReg39 = async (over) => req('POST', '/api/providers/register', { xff: XFF39, token: atsTok39, body: { ...TERMS,
+      name: 'Test nurse', providerType: 'nurse', role: 'nurse', nationalId: '30304190100061', licenseNo: 'LIC-0006',
+      qualification: 'دبلوم فني تمريض', certificates: [{ name: 'BLS' }], ...over } });
+    r = await atsReg39({ qualification: '' });
+    check('§39 ATS gate: no qualification -> 400 ats_gate_failed (qualification)', r.status === 400 && r.json?.error === 'ats_gate_failed' && (r.json?.failedGates || []).some((g) => g.gate === 'qualification'), JSON.stringify(r.json));
+    r = await atsReg39({ certificates: [] });
+    check('§39 ATS gate: no certificate -> 400 ats_gate_failed (certificate)', r.status === 400 && r.json?.error === 'ats_gate_failed' && (r.json?.failedGates || []).some((g) => g.gate === 'certificate'), JSON.stringify(r.json));
+    r = await atsReg39({});
+    check('§39 ATS gates pass with qualification + certificate -> 201', r.status === 201 && r.json?.atsGates?.passed === true, JSON.stringify(r.json));
+    const atsId39 = r.json?.id;
+    r = await req('POST', `/api/admin/providers/${atsId39}/verify`, { token: adminToken, body: { role: 'nurse' } });
+    check('§39 admin verify before the interview passes -> 409 interview_required', r.status === 409 && r.json?.error === 'interview_required', JSON.stringify(r.json));
+
+    // 39f. ATS points: structured CV completeness (5 -> 9), fresh
+    // verification counts (+5), expired/stale credentials count 0,
+    // re-evaluation lists the stale credential and never bans.
+    const ptsProv39 = await registerProvider('01039000007', 'nurse', { xff: XFF39 });
+    check('§39 ATS points provider registered', ptsProv39.regStatus === 201, JSON.stringify(ptsProv39.reg));
+    let pts39 = await me39(ptsProv39.token);
+    check('§39 completeness is 5 at registration (name/phone/qualification/licence/national ID)', pts39?.points?.completeness === 5, JSON.stringify(pts39?.points));
+    r = await req('POST', '/api/providers/me/cv', { token: ptsProv39.token, body: { experienceYears: 5, workplace: 'El Quseir Hospital', summary: 'Emergency nurse with five years of experience in triage and home care.', languages: ['ar', 'en'] } });
+    check('§39 CV form saved', r.status === 200, JSON.stringify(r.json)?.slice(0, 200));
+    pts39 = await me39(ptsProv39.token);
+    check('§39 completeness is 9 after the CV form (all but the CV file)', pts39?.points?.completeness === 9, JSON.stringify(pts39?.points));
+    r = await req('POST', `/api/admin/providers/${ptsProv39.providerId}/credentials/0/verify?kind=certificate`, { token: adminToken, body: { verified: true } });
+    check('§39 admin verifies the BLS certificate', r.status === 200, JSON.stringify(r.json)?.slice(0, 200));
+    pts39 = await me39(ptsProv39.token);
+    check('§39 fresh verified certificate counts +5 points', pts39?.points?.certificates === 5, JSON.stringify(pts39?.points));
+    r = await req('POST', `/api/admin/providers/${ptsProv39.providerId}/credentials`, { token: adminToken, body: { kind: 'certificate', name: 'Expired Cert', verified: true, expiresAt: new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString() } });
+    check('§39 admin adds an already-expired certificate (verified)', r.status === 201, JSON.stringify(r.json)?.slice(0, 200));
+    pts39 = await me39(ptsProv39.token);
+    check('§39 expired certificate counts 0 points (still 5)', pts39?.points?.certificates === 5, JSON.stringify(pts39?.points));
+    r = await req('POST', `/api/admin/providers/${ptsProv39.providerId}/credentials`, { token: adminToken, body: { kind: 'course', name: 'ACLS' } });
+    check('§39 admin adds an ACLS course (unverified)', r.status === 201, JSON.stringify(r.json)?.slice(0, 200));
+    const sevenMonthsAgo39 = new Date(Date.now() - 210 * 24 * 60 * 60 * 1000).toISOString();
+    r = await req('POST', `/api/admin/providers/${ptsProv39.providerId}/credentials/0/verify?kind=course`, { token: adminToken, body: { verified: true, verifiedAt: sevenMonthsAgo39 } });
+    check('§39 admin verifies the course with a 7-month-old verifiedAt', r.status === 200, JSON.stringify(r.json)?.slice(0, 200));
+    pts39 = await me39(ptsProv39.token);
+    check('§39 stale (7-month-old) verification counts 0 course points', pts39?.points?.courses === 0, JSON.stringify(pts39?.points));
+    r = await req('POST', `/api/admin/providers/${ptsProv39.providerId}/reevaluate`, { token: adminToken, body: {} });
+    check('§39 admin re-evaluate returns the breakdown + flags the stale course', r.status === 200 && (r.json?.staleDocuments || []).some((d) => d.kind === 'course' && d.name === 'ACLS') && r.json?.points?.courses === 0 && r.json?.tierDropped === false, JSON.stringify(r.json?.staleDocuments));
+
+    // 39g. Periodic re-evaluation respects the 6-month clock: a
+    // freshly registered provider keeps a manual Elite through a sweep.
+    const freshProv39 = await registerProvider('01039000012', 'nurse', { xff: XFF39 });
+    const freshVer39 = await verify39(freshProv39);
+    check('§39 fresh provider verified for the sweep test', freshVer39.passed && freshVer39.verified, JSON.stringify(freshVer39.ver));
+    r = await req('POST', `/api/admin/providers/${freshProv39.providerId}/tier`, { token: adminToken, body: { tier: 'Elite' } });
+    check('§39 admin sets the fresh provider to Elite (manual)', r.status === 200 && r.json?.tier === 'Elite', JSON.stringify(r.json));
+    r = await req('POST', '/api/jobs/sweep', { token: adminToken });
+    check('§39 sweep runs', r.status === 200 && r.json?.ok === true, JSON.stringify(r.json)?.slice(0, 200));
+    r = await req('GET', '/api/admin/providers', { token: adminToken });
+    const freshAfter39 = (r.json || []).find((p) => p.id === freshProv39.providerId);
+    check('§39 freshly registered provider is NOT re-evaluated by the sweep (manual Elite kept)', freshAfter39?.tier === 'Elite', JSON.stringify(freshAfter39));
+
+    // 39h. City switcher (server): provider city, booking city,
+    // cross-city accept gate, admin ?city= filter, interest list.
+    const qProv39 = await registerProvider('01039000009', 'nurse', { xff: XFF39 });
+    check('§39 Quseir provider defaults to el-quseir', qProv39.regStatus === 201 && qProv39.reg?.json?.city === 'el-quseir', JSON.stringify(qProv39.reg?.json));
+    const hProv39 = await registerProvider('01039000010', 'nurse', { xff: XFF39, city: 'hurghada' });
+    check('§39 Hurghada provider registers with city hurghada', hProv39.regStatus === 201 && hProv39.reg?.json?.city === 'hurghada', JSON.stringify(hProv39.reg?.json));
+    const qVer39 = await verify39(qProv39);
+    const hVer39 = await verify39(hProv39);
+    check('§39 both city providers verified', qVer39.passed && qVer39.verified && hVer39.passed && hVer39.verified, JSON.stringify({ q: qVer39.ver, h: hVer39.ver }));
+    const cityPat39 = await otpUser39('01039000015');
+    r = await book39(cityPat39.token, 'standard', { city: 'hurghada' });
+    check('§39 booking created with city hurghada', r.status === 201 && r.json?.city === 'hurghada', JSON.stringify(r.json));
+    const hBk39 = r.json?.id;
+    r = await book39(cityPat39.token, 'standard', { city: 'cairo' });
+    check('§39 booking with an unknown city -> 400', r.status === 400, JSON.stringify(r.json));
+    r = await req('POST', `/api/bookings/${hBk39}/accept`, { token: qProv39.token });
+    check('§39 Quseir provider cannot accept a Hurghada booking -> 403', r.status === 403, JSON.stringify(r.json));
+    r = await req('POST', `/api/bookings/${hBk39}/accept`, { token: hProv39.token });
+    check('§39 Hurghada provider accepts the Hurghada booking -> 200', r.status === 200 && r.json?.status === 'accepted', JSON.stringify(r.json));
+    r = await req('GET', '/api/admin/providers?city=hurghada', { token: adminToken });
+    check('§39 admin providers ?city=hurghada lists only the Hurghada provider', r.status === 200 && (r.json || []).some((p) => p.id === hProv39.providerId) && !(r.json || []).some((p) => p.id === qProv39.providerId), JSON.stringify((r.json || []).map((p) => p.id)));
+    r = await req('GET', '/api/admin/providers?city=el-quseir', { token: adminToken });
+    check('§39 admin providers ?city=el-quseir lists the Quseir provider, not Hurghada', r.status === 200 && (r.json || []).some((p) => p.id === qProv39.providerId) && !(r.json || []).some((p) => p.id === hProv39.providerId), JSON.stringify((r.json || []).map((p) => p.id)));
+    r = await req('POST', '/api/city-interest', { body: { city: 'hurghada', phone: '01039000013', name: 'Test' } });
+    check('§39 Hurghada interest registered -> 201', r.status === 201 && r.json?.interest?.city === 'hurghada' && r.json?.interest?.phone === '01039000013', JSON.stringify(r.json));
+    r = await req('POST', '/api/city-interest', { body: { city: 'hurghada', phone: '01039000013', name: 'Test' } });
+    check('§39 same phone+city within 24h is an idempotent 200 (no duplicate)', r.status === 200 && r.json?.alreadyRegistered === true, JSON.stringify(r.json));
+    r = await req('POST', '/api/city-interest', { body: { city: 'el-quseir', phone: '01039000013' } });
+    check('§39 interest in live El Quseir -> 400', r.status === 400, JSON.stringify(r.json));
+    r = await req('POST', '/api/city-interest', { body: { city: 'cairo', phone: '01039000013' } });
+    check('§39 interest in an unknown city -> 400', r.status === 400, JSON.stringify(r.json));
+    r = await req('GET', '/api/admin/city-interest', { token: adminToken });
+    check('§39 admin lists the Hurghada interest', r.status === 200 && (r.json?.interest || []).some((x) => x.city === 'hurghada' && x.phone === '01039000013'), JSON.stringify(r.json?.interest));
+    r = await req('GET', '/api/admin/city-interest?city=el-quseir', { token: adminToken });
+    check('§39 admin interest ?city=el-quseir excludes the Hurghada record', r.status === 200 && !(r.json?.interest || []).some((x) => x.phone === '01039000013'), JSON.stringify(r.json?.interest));
+
+    // 39i. Bag (main server): issue 201, second issue 409, provider
+    // sees it, admin lists it, return stops it, re-issue + forfeit.
+    const bagProv39 = await registerProvider('01039000011', 'nurse', { xff: XFF39 });
+    const bagVer39 = await verify39(bagProv39);
+    check('§39 bag provider verified', bagVer39.passed && bagVer39.verified, JSON.stringify(bagVer39.ver));
+    r = await req('POST', `/api/admin/providers/${bagProv39.providerId}/bag`, { token: adminToken, body: { action: 'issue' } });
+    check('§39 admin issues a bag -> 201, 3150 EGP, active, 0 paid', r.status === 201 && r.json?.priceEgp === 3150 && r.json?.status === 'active' && r.json?.paidEgp === 0, JSON.stringify(r.json));
+    const bagId39 = r.json?.id;
+    r = await req('POST', `/api/admin/providers/${bagProv39.providerId}/bag`, { token: adminToken, body: { action: 'issue' } });
+    check('§39 second active bag for the same provider -> 409', r.status === 409, JSON.stringify(r.json));
+    r = await req('GET', '/api/providers/bag', { token: bagProv39.token });
+    check('§39 provider sees their active bag (3150 / 0 paid / 3150 remaining)', r.status === 200 && r.json?.active?.id === bagId39 && r.json?.active?.remainingEgp === 3150, JSON.stringify(r.json));
+    r = await req('GET', '/api/admin/bags', { token: adminToken });
+    check('§39 admin bags list shows the bag with provider name/phone', r.status === 200 && (r.json?.bags || []).some((b) => b.id === bagId39 && b.providerPhone === '01039000011'), JSON.stringify((r.json?.bags || []).slice(0, 2)));
+    r = await req('POST', `/api/admin/providers/${bagProv39.providerId}/bag`, { token: adminToken, body: { action: 'return' } });
+    check('§39 admin returns the bag -> returned', r.status === 200 && r.json?.status === 'returned', JSON.stringify(r.json));
+    r = await req('GET', '/api/providers/bag', { token: bagProv39.token });
+    check('§39 provider has no active bag after return', r.status === 200 && r.json?.active == null, JSON.stringify(r.json));
+    r = await req('POST', `/api/admin/providers/${bagProv39.providerId}/bag`, { token: adminToken, body: { action: 'issue' } });
+    check('§39 re-issue after return -> 201 (new bag)', r.status === 201 && r.json?.id !== bagId39, JSON.stringify(r.json));
+    r = await req('POST', `/api/admin/providers/${bagProv39.providerId}/bag`, { token: adminToken, body: { action: 'forfeit' } });
+    check('§39 admin forfeits the bag -> forfeit (remainder becomes a settlement debt)', r.status === 200 && r.json?.status === 'forfeit', JSON.stringify(r.json));
+    // v2.1.14 (item 5, wallet gap): the forfeit lands in the provider's
+    // OWN wallet settlements at the next sweep — the bag lines are
+    // visible in their own ledger, not only in the admin panel.
+    r = await req('POST', '/api/jobs/sweep', { token: adminToken });
+    check('§39 sweep after forfeit runs', r.status === 200 && r.json?.ok === true, JSON.stringify(r.json)?.slice(0, 200));
+    r = await req('GET', '/api/providers/wallet', { token: bagProv39.token });
+    check('§39 provider wallet lists own settlements with the bag forfeit line (3150)', r.status === 200 && (r.json?.settlements || []).some((s) => s.providerId === bagProv39.providerId && (s.totals?.bagForfeitEgp || 0) === 3150), JSON.stringify((r.json?.settlements || []).map((s) => s.totals)).slice(0, 300));
+
+    // 39j. Seeded second server: commission band steps 0 -> 2 on two
+    // months of 200 visits (never back up), phase prices follow, the
+    // bag deducts 250/week from a settleable online booking, a forfeit
+    // adds the remainder once, and an overdue provider is re-evaluated
+    // (manual Elite -> Starter) by the sweep.
+    {
+      const DATA39 = path.join(__dirname, 'smoke-data-39.json');
+      if (fs.existsSync(DATA39)) fs.unlinkSync(DATA39);
+      const curKey39 = new Date().toISOString().slice(0, 7);
+      const prevKey39 = (key) => { const [y, m] = key.split('-').map(Number); return new Date(Date.UTC(y, m - 2, 1)).toISOString().slice(0, 7); };
+      const m1_39 = prevKey39(curKey39);
+      const m2_39 = prevKey39(m1_39);
+      const seedBookings39 = {};
+      for (let i = 0; i < 200; i++) {
+        for (const [mk, tag] of [[m1_39, 'm1'], [m2_39, 'm2']]) {
+          // providerId 'prov_other': the volume counts for the BAND
+          // review (all bookings) but must NOT count as prov_seed's
+          // cases (+25 pts) or their volume bonus (1500 carryover).
+          seedBookings39[`bk_seed_${tag}_${i}`] = { id: `bk_seed_${tag}_${i}`, kind: 'standard', status: 'released', releasedAt: `${mk}-15T12:00:00.000Z`, settleableAt: null, settledWeekKey: '2026-01', providerId: 'prov_other', patientPhone: '01000000001', serviceCode: 'standard', amountEgp: 450, providerShareEgp: 315, appShareEgp: 135, paymentMethod: 'instapay', cashCollectedByProvider: false, complaintStatus: null, circumventionHold: false };
+        }
+      }
+      seedBookings39.bk_seed_bag = { id: 'bk_seed_bag', kind: 'standard', status: 'released', releasedAt: new Date(Date.now() - 3 * 24 * 60 * 60 * 1000).toISOString(), settleableAt: null, providerId: 'prov_seed', patientPhone: '01000000001', serviceCode: 'standard', amountEgp: 450, baseEgp: 450, commissionBaseEgp: 450, providerShareEgp: 315, appShareEgp: 135, paymentMethod: 'instapay', cashCollectedByProvider: false, complaintStatus: null, circumventionHold: false };
+      const seed39 = {
+        bookings: seedBookings39,
+        providers: { prov_seed: { id: 'prov_seed', demo: false, phone: '01000000002', name: 'Seed Provider', role: 'nurse', providerType: 'nurse', city: 'el-quseir', tier: 'Elite', status: 'verified', nationalIdLast4: '0002', licenseLast4: 'SEED', certificates: [{ name: 'BLS', verified: false }], courses: [], languageCertificates: [], extraLanguages: [], claimedLanguages: [], qualification: 'دبلوم فني تمريض', cv: { qualification: 'دبلوم فني تمريض', experienceYears: null, workplace: null, summary: null, languages: [] }, atsGates: { passed: true, failed: [] }, lastReevaluatedAt: new Date(Date.now() - 210 * 24 * 60 * 60 * 1000).toISOString(), interviewStatus: 'passed', interviewScore: 36, interviewPoints: 20, ratingAvg: null, completedVisits: 0, casesByWeek: {}, joinedAt: new Date().toISOString(), createdAt: new Date().toISOString(), warnings: [], suspended: false, permanentBan: false, documents: [], cvEvaluation: null, verifiedCertificates: 0 } },
+        bags: [{ id: 'bag_seed', providerId: 'prov_seed', priceEgp: 3150, paidEgp: 0, status: 'active', installments: [], issuedAt: new Date().toISOString(), issuedBy: 'admin' }],
+        commissionBand: { index: 0, history: [], lastReviewMonth: curKey39 },
+      };
+      fs.writeFileSync(DATA39, JSON.stringify(seed39));
+      const env39 = { ...process.env, PORT: '3459', NODE_ENV: 'test', DATA_FILE: DATA39, MOCK_OTP: 'true', JWT_SECRET: 'smoke-test-secret', ADMIN_PIN: TEST_ADMIN_PIN, AUTO_RELEASE_MS: '1000', BOOKING_LIMIT_MAX: '1000', CANCEL_WINDOW_MS: '5000', MIN_VISIT_MS: '0', SWEEP_INTERVAL_MS: '3600000' };
+      let child39 = spawn('node', [path.join(__dirname, '..', 'server.js')], { env: env39, stdio: ['ignore', 'pipe', 'pipe'] });
+      const req39b = async (method, p, { token, body } = {}) => {
+        const headers = { 'Content-Type': 'application/json' };
+        if (token) headers.Authorization = `Bearer ${token}`;
+        const rr = await fetch('http://127.0.0.1:3459' + p, { method, headers, body: body ? JSON.stringify(body) : undefined });
+        let json = null; try { json = await rr.json(); } catch {}
+        return { status: rr.status, json };
+      };
+      try {
+        let up39 = false;
+        for (let i = 0; i < 40; i++) { try { const rr = await fetch('http://127.0.0.1:3459/health'); if (rr.ok) { up39 = true; break; } } catch {} await sleep(250); }
+        check('§39 seeded second server starts', up39);
+        if (up39) {
+          const ar39 = await req39b('POST', '/api/admin/pin/verify', { body: { pin: TEST_ADMIN_PIN } });
+          const tok39b = ar39.json?.token;
+          check('§39 seeded server admin login', ar39.status === 200 && !!tok39b, JSON.stringify(ar39.json));
+          r = await req39b('GET', '/api/bootstrap');
+          check('§39 seeded bootstrap: band 0, standard 450 before the review', r.json?.commission?.index === 0 && (r.json?.services || []).find((s) => s.code === 'standard')?.price_egp === 450, JSON.stringify(r.json?.commission));
+          r = await req39b('POST', '/api/admin/commission/review', { token: tok39b, body: {} });
+          check('§39 review steps 0 -> 2 on two months of 200 visits', r.status === 200 && r.json?.review?.stepped === true && r.json?.review?.toBand === 2 && r.json?.review?.months?.[0]?.volume === 200 && r.json?.review?.months?.[1]?.volume === 200 && r.json?.commission?.index === 2, JSON.stringify(r.json?.review));
+          r = await req39b('GET', '/api/bootstrap');
+          check('§39 phase prices follow the band: standard 400, gp 700, physio 550 at band 2', (r.json?.services || []).find((s) => s.code === 'standard')?.price_egp === 400 && (r.json?.services || []).find((s) => s.code === 'gp')?.price_egp === 700 && (r.json?.services || []).find((s) => s.code === 'physio_session')?.price_egp === 550, JSON.stringify((r.json?.services || []).filter((s) => ['standard', 'gp', 'physio_session'].includes(s.code))));
+          r = await req39b('POST', '/api/admin/commission/review', { token: tok39b, body: {} });
+          check('§39 a second review never steps the band back up (stays 2)', r.status === 200 && r.json?.review?.stepped === false && r.json?.commission?.index === 2, JSON.stringify(r.json?.review));
+          r = await req39b('POST', '/api/jobs/sweep', { token: tok39b });
+          check('§39 seeded sweep re-evaluates the overdue provider (manual Elite -> Starter)', r.status === 200 && (r.json?.reevaluated || []).some((x) => x.providerId === 'prov_seed' && x.previousTier === 'Elite' && x.tier === 'Starter' && x.tierDropped === true), JSON.stringify(r.json?.reevaluated));
+          r = await req39b('GET', '/api/admin/settlements?providerId=prov_seed', { token: tok39b });
+          const stl39 = (r.json?.settlements || [])[0];
+          check('§39 bag settlement: app owes 65 (315 - 250 installment), bag 250 deducted, 2900 remaining', !!stl39 && stl39.totals?.appOwesProviderEgp === 65 && stl39.totals?.providerOwesAppEgp === 0 && stl39.totals?.bagInstallmentEgp === 250 && stl39.totals?.bagRemainingEgp === 2900 && stl39.totals?.bagId === 'bag_seed', JSON.stringify(stl39?.totals));
+          r = await req39b('GET', '/api/admin/bags', { token: tok39b });
+          const bagSeed39 = (r.json?.bags || []).find((b) => b.id === 'bag_seed');
+          check('§39 bag record after the settlement: 250 paid, 2900 remaining', !!bagSeed39 && bagSeed39.paidEgp === 250 && bagSeed39.remainingEgp === 2900, JSON.stringify(bagSeed39));
+          r = await req39b('POST', '/api/admin/providers/prov_seed/bag', { token: tok39b, body: { action: 'forfeit' } });
+          check('§39 forfeit the seeded bag -> forfeit', r.status === 200 && r.json?.status === 'forfeit', JSON.stringify(r.json));
+          // The forfeit debt lands in the NEXT week's settlement (the
+          // same-week guard skips a second record for this provider):
+          // move the first settlement to last week and restart.
+          try { child39.kill('SIGTERM'); } catch {}
+          await sleep(500);
+          const data39b = JSON.parse(fs.readFileSync(DATA39, 'utf8'));
+          if (Array.isArray(data39b.settlements) && data39b.settlements[0]) data39b.settlements[0].weekKey = isoWeekKey(new Date(Date.now() - 7 * 24 * 60 * 60 * 1000));
+          fs.writeFileSync(DATA39, JSON.stringify(data39b));
+          child39 = spawn('node', [path.join(__dirname, '..', 'server.js')], { env: env39, stdio: ['ignore', 'pipe', 'pipe'] });
+          let up39b = false;
+          for (let i = 0; i < 40; i++) { try { const rr = await fetch('http://127.0.0.1:3459/health'); if (rr.ok) { up39b = true; break; } } catch {} await sleep(250); }
+          check('§39 seeded server restarts after the weekKey move', up39b);
+          const ar39b = await req39b('POST', '/api/admin/pin/verify', { body: { pin: TEST_ADMIN_PIN } });
+          const tok39c = ar39b.json?.token;
+          check('§39 seeded server admin login after restart', ar39b.status === 200 && !!tok39c, JSON.stringify(ar39b.json));
+          r = await req39b('POST', '/api/jobs/sweep', { token: tok39c });
+          check('§39 second seeded sweep runs (new week)', r.status === 200 && r.json?.ok === true, JSON.stringify(r.json)?.slice(0, 200));
+          r = await req39b('GET', '/api/admin/settlements?providerId=prov_seed', { token: tok39c });
+          const stl2_39 = (r.json?.settlements || [])[0]; // newest first: [0] is the forfeit settlement, [1] the original
+          check('§39 forfeit settlement: provider owes the 2900 remainder once', (r.json?.settlements || []).length === 2 && !!stl2_39 && stl2_39.totals?.bagForfeitEgp === 2900 && stl2_39.totals?.providerOwesAppEgp === 2900 && stl2_39.totals?.appOwesProviderEgp === 0, JSON.stringify(stl2_39?.totals));
+          r = await req39b('POST', '/api/jobs/sweep', { token: tok39c });
+          r = await req39b('GET', '/api/admin/settlements?providerId=prov_seed', { token: tok39c });
+          check('§39 third sweep creates no third settlement (forfeit applied once)', (r.json?.settlements || []).length === 2, JSON.stringify({ count: (r.json?.settlements || []).length }));
+        }
+      } finally {
+        try { child39.kill('SIGTERM'); } catch {}
+        await sleep(500);
+        if (fs.existsSync(DATA39)) fs.unlinkSync(DATA39);
+      }
+    }
   }
 
   // --- 14. logout / refresh revocation ---------------------------------

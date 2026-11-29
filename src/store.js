@@ -54,7 +54,8 @@ function seed() {
       role: 'nurse', providerType: 'nurse', tier: 'Starter', status: 'pending',
       nationalIdHash: sha256('00000000000001'), nationalIdLast4: '0001',
       licenseHash: sha256('DEMO-LIC-0001'), licenseLast4: '0001',
-      certificates: [], courses: [], languageCertificates: [], extraLanguages: [], verifiedCertificates: 0,
+      qualification: 'دبلوم فني تمريض',
+      certificates: [{ name: 'First Aid', verified: false }], courses: [], languageCertificates: [], extraLanguages: [], verifiedCertificates: 0,
       interviewStatus: 'not_started', interviewScore: null, interviewPoints: 0,
       ratingAvg: null, completedVisits: 0, casesByWeek: {},
       joinedAt: nowIso(),
@@ -65,7 +66,8 @@ function seed() {
       role: 'nurse', providerType: 'nurse', tier: 'Pro', status: 'pending',
       nationalIdHash: sha256('00000000000002'), nationalIdLast4: '0002',
       licenseHash: sha256('DEMO-LIC-0002'), licenseLast4: '0002',
-      certificates: [], courses: [], languageCertificates: [{ language: 'de', certificateName: 'Demo German certificate', verified: false }], extraLanguages: [{ language: 'de', certified: true }],
+      qualification: 'دبلوم فني تمريض',
+      certificates: [{ name: 'First Aid', verified: false }], courses: [], languageCertificates: [{ language: 'de', certificateName: 'Demo German certificate', verified: false }], extraLanguages: [{ language: 'de', certified: true }],
       verifiedCertificates: 0,
       interviewStatus: 'not_started', interviewScore: null, interviewPoints: 0,
       ratingAvg: null, completedVisits: 0, casesByWeek: {},
@@ -98,11 +100,32 @@ function seed() {
     promo: null, // {commissionPct, until, setAt, setBy} — live admin override; null = tier rates
     promoMonths: {}, // 'YYYY-MM' -> true — promo months used (max 2 per calendar year)
     // v2.1.4 — launch-month shift offer (owner-approved 26 Nov 2026):
-    // {active, until, setAt, setBy}; null = off. When active, single
-    // shift12/shift24 bookings pay the provider on the 700/1,200
-    // reference price while the patient pays 500/850 (see catalog.js
-    // LAUNCH_OFFER_REFERENCE + releaseBooking in routes.js).
+    // {active, until, setAt, setBy}; null = off. SUPERSEDED v2.1.14 by
+    // the launch price list — the reference now equals the launch prices
+    // (850/1,150), so the offer is a no-op (topup 0); see catalog.js.
     launchOffer: null,
+    // v2.1.14 — volume-stepped commission band (owner decision 29 Nov
+    // 2026): {index 0–4, history[], lastReviewMonth 'YYYY-MM'}. Index 0
+    // = launch (30/25/20); the band steps DOWN (index up) only after two
+    // consecutive months above the next band's threshold, and never steps
+    // back up. The active band also selects the phase price list.
+    commissionBand: { index: 0, history: [], lastReviewMonth: null },
+    // v2.1.14 — first-visit discount + referral credit (owner-approved
+    // 29 Nov 2026): {active, until, setAt, setBy}; null = off. Both
+    // app-funded; the provider is always paid on the FULL price.
+    firstVisitOffer: null,
+    referralOffer: null,
+    // v2.1.14 — provider bags: {id, providerId, priceEgp, paidEgp,
+    // status: active|paid|returned|forfeit, installments[], issuedAt,
+    // closedAt, closeReason, forfeitApplied, forfeitSettlementId}.
+    bags: [],
+    // v2.1.14 — last periodic ATS re-evaluation sweep (observability;
+    // the per-provider lastReevaluatedAt is the real gate).
+    lastReevaluationSweepAt: null,
+    // v2.1.14 (item 11) — Hurghada "coming soon" interest list:
+    // {id, city, phone, name, createdAt}. Patients in a not-yet-open
+    // city register so the admin can notify them at launch.
+    cityInterest: [],
     // v2.1.0 — notifications (in-app center + FCM push + SMS fallback)
     // and the Quseir doctors directory (seeded EMPTY on purpose — the
     // admin adds real doctors with their consent; no fake doctors).
@@ -232,6 +255,9 @@ class Store {
     if (!this.data.promoMonths) this.data.promoMonths = {};
     if (!('promo' in this.data)) this.data.promo = null;
     if (!('launchOffer' in this.data)) this.data.launchOffer = null;
+    // v2.1.14 — volume-stepped commission band (self-heals old files).
+    if (!this.data.commissionBand || typeof this.data.commissionBand !== 'object') this.data.commissionBand = { index: 0, history: [], lastReviewMonth: null };
+    if (!Array.isArray(this.data.commissionBand.history)) this.data.commissionBand.history = [];
     if (!this.data.devices) this.data.devices = {};
     if (!this.data.notifications) this.data.notifications = {};
     // v2.1.7 — client reports + rate-limit buckets.
@@ -381,6 +407,7 @@ class Store {
       id: p.id, demo: !!p.demo, name: p.name, role: p.role,
       providerType: p.providerType || p.role,
       tier: p.tier, status: p.status, nationalIdLast4: p.nationalIdLast4,
+      city: p.city || 'el-quseir', // v2.1.14 (item 11) — provider's city; lists filter by it
       licenseLast4: p.licenseLast4, certificates: p.certificates || [],
       courses: p.courses || [], languageCertificates: p.languageCertificates || [],
       extraLanguages: p.extraLanguages || [], verifiedCertificates: p.verifiedCertificates || 0,
@@ -406,6 +433,17 @@ class Store {
     if (opts.admin || opts.self) out.cvEvaluation = p.cvEvaluation || null;
     if (opts.points) out.points = opts.points;
     else if (p.points) out.points = p.points;
+    // v2.1.14 — ATS CV (structured) + hard-gate result + active bag.
+    // The CV is the provider's own data (self/admin only); the bag
+    // summary shows price / paid / remaining / status.
+    if (opts.admin || opts.self) {
+      out.qualification = p.qualification || (p.cv && p.cv.qualification) || null;
+      out.cv = p.cv || null;
+      out.atsGates = p.atsGates || null;
+      out.lastReevaluatedAt = p.lastReevaluatedAt || null;
+      const bag = (this.data.bags || []).find((b) => b.providerId === p.id && b.status === 'active') || null;
+      out.bag = bag ? { id: bag.id, priceEgp: bag.priceEgp, paidEgp: bag.paidEgp || 0, remainingEgp: Math.max(0, (bag.priceEgp || 3150) - (bag.paidEgp || 0)), status: bag.status, installments: bag.installments || [], issuedAt: bag.issuedAt } : null;
+    }
     if (opts.admin || opts.self) out.phone = p.phone;
     if (opts.admin) out.warnings = p.warnings || [];
     if (opts.admin) out.volumeBonus = p.volumeBonus || null; // v2.0.9 snapshot (wallet recomputes live)
@@ -423,6 +461,7 @@ class Store {
       id: b.id, kind: b.kind, serviceCode: b.serviceCode, serviceName: b.serviceName,
       category: b.category || 'nursing', riskLevel: b.riskLevel || 'standard',
       status: b.status, amountEgp: b.amountEgp, distanceKm: b.distanceKm,
+      city: b.city || 'el-quseir', // v2.1.14 (item 11) — radar is city-filtered; the item still carries its city
       distanceBand: b.distanceBand, scheduledAt: b.scheduledAt, night,
       eliteEarly: !!opts.eliteEarly, preferredForYou: !!opts.preferredForYou,
       createdAt: b.createdAt,
@@ -456,7 +495,7 @@ class Store {
         return this.radarBooking(b);
       }
     }
-    const out = { ...b, service: b.serviceCode, total: b.amountEgp, night: isNight(b.scheduledAt) };
+    const out = { ...b, service: b.serviceCode, total: b.amountEgp, night: isNight(b.scheduledAt), city: b.city || 'el-quseir' };
     if (viewer && viewer.role === 'provider' && b.patientPhone !== viewer.phone) {
       delete out.alternateContact;
       delete out.insurer;

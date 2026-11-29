@@ -8,7 +8,7 @@ const crypto = require('crypto');
 const { store, sha256, saltedSha256, matchesSaltedHash, newId, nowIso, isNight } = require('./store');
 const { makeCode, hashOtpCode, verifyOtpCode, getMockCode, pickProvider, normalizePhone } = require('./otp');
 const { issueTokens, verifyRefreshToken, detectRefreshReuse, revokeRefreshToken, requireAuth, requireRole, requireAdmin, issueAdminToken } = require('./auth');
-const { computePoints, isoWeekKey, currentWeekKey, touristCompatible, touristCompatibleFor, hasLanguageBadge, englishBlocked } = require('./points');
+const { computePoints, computeCompleteness, isVerificationFresh, isoWeekKey, currentWeekKey, touristCompatible, touristCompatibleFor, hasLanguageBadge, englishBlocked } = require('./points');
 const cat = require('./catalog');
 const { evaluateProviderDocuments } = require('./evaluate');
 const notify = require('./notify');
@@ -413,7 +413,11 @@ function commissionBaseOf(b) {
 function sharesFor(b, pct) {
   const total = b.amountEgp;
   const feeEgp = b.distanceFeeEgp || 0;
-  const voucher = b.voucherDiscountEgp || 0;
+  // v2.1.14 — app-funded discounts (loyalty voucher + first-visit
+  // discount) come out of the APP's share only: the provider is always
+  // paid on the FULL price.
+  const discount = (b.voucherDiscountEgp || 0) + (b.firstVisitDiscountEgp || 0);
+  const voucher = discount;
   const offerRef = b.launchOffer && b.launchOffer.referenceEgp != null ? b.launchOffer.referenceEgp : null;
   if (offerRef != null) {
     const refBase = offerRef - feeEgp;
@@ -444,6 +448,172 @@ function packageDayReleasable(d) {
   }
   return false;
 }
+// ---------------------------------------------------------------- v2.1.14 — provider bag
+// Owner decision 29 Nov 2026: the app sells the 10-visit bag to the
+// provider for 3,150 EGP, repaid from Thursday settlements: 250/week
+// for 12 weeks + 150 in week 13. The bag stays APP property until
+// fully paid. If the provider leaves before payoff they return the bag
+// (status 'returned', installments stop) or the remainder is deducted
+// from their final settlement (status 'forfeit' — a one-time debt
+// applied at the next settlement that has activity).
+function activeBagFor(providerId) {
+  return (store.data.bags || []).find((b) => b.providerId === providerId && b.status === 'active') || null;
+}
+function bagRemaining(bag) {
+  return Math.max(0, (bag.priceEgp || cat.BAG_PRICE_EGP) - (bag.paidEgp || 0));
+}
+function bagNextAmount(bag) {
+  const remaining = bagRemaining(bag);
+  if (remaining <= 0) return 0;
+  const fullWeeks = cat.BAG_WEEKLY_INSTALLMENT_EGP * cat.BAG_INSTALLMENT_WEEKS; // 3000
+  return Math.min(remaining, (bag.paidEgp || 0) >= fullWeeks ? cat.BAG_FINAL_WEEK_EGP : cat.BAG_WEEKLY_INSTALLMENT_EGP);
+}
+function publicBag(bag) {
+  if (!bag) return null;
+  return { id: bag.id, providerId: bag.providerId, priceEgp: bag.priceEgp, paidEgp: bag.paidEgp || 0, remainingEgp: bagRemaining(bag), status: bag.status, installments: bag.installments || [], issuedAt: bag.issuedAt, closedAt: bag.closedAt || null, closeReason: bag.closeReason || null };
+}
+
+// ---------------------------------------------------------------- v2.1.14 — first-visit discount + referral credit
+// Both app-funded; the provider is ALWAYS paid on the FULL price (the
+// discount comes out of the app's share, exactly like a loyalty
+// voucher — see sharesFor/cashNetEgp). Both default OFF; the admin
+// enables them at launch (POST /api/admin/first-visit-offer,
+// /api/admin/referral-offer), exactly like the launch-month shift offer.
+function activeFirstVisitOffer() {
+  const s = store.data.firstVisitOffer;
+  if (!s || s.active !== true) return null;
+  if (s.until && new Date(s.until).getTime() <= Date.now()) return null;
+  return { active: true, until: s.until || null, setAt: s.setAt || null };
+}
+function activeReferralOffer() {
+  const s = store.data.referralOffer;
+  if (!s || s.active !== true) return null;
+  if (s.until && new Date(s.until).getTime() <= Date.now()) return null;
+  return { active: true, until: s.until || null, setAt: s.setAt || null };
+}
+// 20% off the first local booking of a new patient (no prior bookings
+// at all, discount not used before), capped at 50 EGP. Returns 0 when
+// the offer is off or the patient is not new.
+function firstVisitDiscountFor(patientPhone, totalEgp) {
+  if (!activeFirstVisitOffer()) return 0;
+  const userRec = store.data.users[patientPhone];
+  if (userRec && userRec.firstVisitDiscountUsed) return 0;
+  const prior = Object.values(store.data.bookings).some((b) => b.patientPhone === patientPhone);
+  if (prior) return 0;
+  return Math.min(Math.round((totalEgp || 0) * cat.FIRST_VISIT_DISCOUNT_PCT / 100), cat.FIRST_VISIT_DISCOUNT_CAP_EGP);
+}
+// One voucher of any kind (loyalty / referral). Referral vouchers are
+// EXCLUDED from the loyalty count in maybeIssueVouchers (kind filter).
+function issueVoucher(patientPhone, kind, sourceBookingId) {
+  const now = new Date();
+  const v = {
+    id: newId('vou'), patientPhone, kind: kind || 'loyalty',
+    amountEgp: kind === 'referral' ? cat.REFERRAL_CREDIT_EGP : cat.VOUCHER_AMOUNT_EGP,
+    issuedAt: now.toISOString(),
+    expiresAt: new Date(now.getTime() + cat.VOUCHER_VALID_DAYS * 24 * 60 * 60 * 1000).toISOString(),
+    minBookingEgp: cat.VOUCHER_MIN_BOOKING_EGP, status: 'active',
+    sourceBookingId: sourceBookingId || null, usedBookingId: null, usedAt: null,
+  };
+  store.data.vouchers = store.data.vouchers || [];
+  store.data.vouchers.push(v);
+  return v;
+}
+// Referral reward: when the referred patient's FIRST booking is
+// released, BOTH sides get a 50 EGP credit (once per referral). The
+// referrer must still exist; self-referrals never reach here (blocked
+// at registration).
+function maybeIssueReferralVouchers(patientPhone, releasedBookingId) {
+  if (!activeReferralOffer()) return [];
+  const userRec = store.data.users[patientPhone];
+  if (!userRec || !userRec.referredBy || userRec.referralRewarded) return [];
+  if (completedPaidVisits(patientPhone) !== 1) return []; // first released booking only
+  const referrer = store.data.users[userRec.referredBy];
+  if (!referrer) return [];
+  const made = [issueVoucher(userRec.referredBy, 'referral', releasedBookingId), issueVoucher(patientPhone, 'referral', releasedBookingId)];
+  userRec.referralRewarded = true;
+  store.audit('referral.rewarded', patientPhone, { referredBy: userRec.referredBy, voucherIds: made.map((v) => v.id), bookingId: releasedBookingId });
+  return made;
+}
+// Referral code: 6 uppercase hex chars, unique across users.
+function makeReferralCode() {
+  for (let i = 0; i < 10; i++) {
+    const code = crypto.randomBytes(4).toString('hex').slice(0, 6).toUpperCase();
+    const clash = Object.values(store.data.users || {}).some((u) => u.referralCode === code);
+    if (!clash) return code;
+  }
+  return 'REF' + String(Date.now() % 1000).padStart(3, '0');
+}
+
+// ---------------------------------------------------------------- v2.1.14 — ATS CV + re-evaluation
+// Hard gates (owner-approved 29 Nov 2026): a provider application is
+// auto-rejected when ANY gate fails — nursing qualification, a licence
+// on file, a structurally valid national ID, at least one certificate.
+// The gates are checked at registration (400, error ats_gate_failed)
+// and again at admin approval (409); a VERIFIED provider who later
+// loses a gate is flagged + the admin is notified, never auto-banned.
+function atsGateCheck(p) {
+  const failed = [];
+  if (!((p.cv && p.cv.qualification) || p.qualification)) failed.push({ gate: 'qualification', message: 'Nursing qualification is required.' });
+  if (!p.licenseHash && !p.licenseLast4) failed.push({ gate: 'licence', message: 'A licence on file is required.' });
+  if (!p.nationalIdLast4 || !/^\d{4}$/.test(String(p.nationalIdLast4))) failed.push({ gate: 'nationalId', message: 'A structurally valid Egyptian national ID (14 digits) is required.' });
+  if (!Array.isArray(p.certificates) || p.certificates.length < 1) failed.push({ gate: 'certificate', message: 'At least one certificate is required.' });
+  return { passed: failed.length === 0, failed };
+}
+// Re-evaluate ONE provider: stamp grandfathered verifications, recompute
+// points + tier (freshness-aware), recompute ATS gates, record the run.
+// A tier DROP notifies the admin + the provider; the change applies to
+// NEW bookings only (commission is locked at accept time) and NEVER
+// suspends or bans anyone.
+function reevaluateProvider(p, { source = 'manual' } = {}) {
+  if (!p) return null;
+  const nowMs = Date.now();
+  const now = nowIso();
+  // Grandfathered verifications (no verifiedAt) are stamped now, so the
+  // 6-month clock starts at this release for everyone.
+  let stamped = 0;
+  for (const arr of [p.certificates, p.courses]) {
+    for (const e of (arr || [])) {
+      if (e && e.verified === true && !e.verifiedAt) { e.verifiedAt = now; stamped++; }
+    }
+  }
+  const prevTier = p.tier;
+  const pts = recomputeProviderPoints(p, { auditTier: false });
+  const gates = atsGateCheck(p);
+  p.atsGates = gates;
+  p.lastReevaluatedAt = now;
+  const stale = [];
+  for (const [kind, arr] of [['certificate', p.certificates], ['course', p.courses]]) {
+    for (const e of (arr || [])) {
+      if (e && e.verified === true && !isVerificationFresh(e, nowMs)) stale.push({ kind, name: e.name || '', verifiedAt: e.verifiedAt || null, expiresAt: e.expiresAt || null });
+    }
+  }
+  const rank = { Starter: 0, Pro: 1, Elite: 2 };
+  const dropped = (rank[prevTier] ?? 0) > (rank[pts.tier] ?? 0);
+  if (dropped) {
+    store.audit('provider.tier_dropped', p.id, { from: prevTier, to: pts.tier, points: pts.total, source, staleDocuments: stale.length });
+    notifyAdmin({ type: 'tier_dropped', titleAr: 'انخفاض فئة مقدم خدمة', titleEn: 'Provider tier dropped', bodyAr: `${p.name} — من ${prevTier} إلى ${pts.tier} (${pts.total} نقطة)`, bodyEn: `${p.name} — ${prevTier} → ${pts.tier} (${pts.total} pts)`, data: { providerId: p.id } });
+    notify.notifyUser(p.phone, { type: 'tier_changed', titleAr: 'تغيّرت فئتك في شفاء كير', titleEn: 'Your Shifa Care tier changed', bodyAr: `فئتك الآن ${pts.tier} (${pts.total} نقطة). راجع شهاداتك أو تقييمك لاستعادة فئتك — التغيير يطبق على الحجوزات الجديدة فقط.`, bodyEn: `Your tier is now ${pts.tier} (${pts.total} pts). Review your certificates or rating to restore it — the change applies to new bookings only.`, data: { providerId: p.id } }).catch((e) => console.error('[notify] tier drop:', e.message));
+  }
+  store.audit('provider.reevaluated', p.id, { source, tier: pts.tier, previousTier: prevTier, points: pts.total, gatesPassed: gates.passed, staleDocuments: stale.length, stamped });
+  return { providerId: p.id, points: pts, tier: pts.tier, previousTier: prevTier, tierDropped: dropped, atsGates: gates, staleDocuments: stale };
+}
+// v2.1.14 — periodic re-evaluation: each provider is re-evaluated at
+// most once per cycle (default 6 months). The sweep runs every 5
+// minutes, so this per-provider timestamp is what makes the cycle
+// 6-monthly. Returns the providers re-evaluated in this pass.
+function runPeriodicReevaluation() {
+  const nowMs = Date.now();
+  const evaluated = [];
+  for (const p of Object.values(store.data.providers || {})) {
+    if (p.demo) continue;
+    const last = p.lastReevaluatedAt ? new Date(p.lastReevaluatedAt).getTime() : 0;
+    if (last && nowMs - last < config.reevaluationIntervalMs) continue;
+    evaluated.push(reevaluateProvider(p, { source: 'periodic' }));
+  }
+  if (evaluated.length) store.data.lastReevaluationSweepAt = nowIso();
+  return evaluated;
+}
+
 // Weekly settlement records (audit #5): one per provider per ISO week.
 // RECORDS ONLY — no money moves (that needs a bank account).
 // v2.1.6 (C2/C3/C4): the record is a SNAPSHOT generated at the first
@@ -563,13 +733,32 @@ function generateSettlements() {
     let provOwes2 = provOwes + adjCashRefund;
     if (appOwes2 < 0) { provOwes2 += -appOwes2; appOwes2 = 0; }
     if (provOwes2 < 0) { appOwes2 += -provOwes2; provOwes2 = 0; }
+    // v2.1.14 — provider bag: deduct this week's installment from what
+    // the app owes (never below zero; a short week deducts only what is
+    // payable and the rest stays on the bag). A forfeited bag (provider
+    // left without returning it) adds the whole remaining balance as a
+    // one-time debt, once, at the next settlement with activity.
+    const bag = activeBagFor(p.id);
+    let bagInstallmentEgp = 0, bagForfeitEgp = 0;
+    if (bag && appOwes2 > 0) {
+      bagInstallmentEgp = Math.min(bagNextAmount(bag), appOwes2);
+      appOwes2 -= bagInstallmentEgp;
+    }
+    const forfeitBag = (store.data.bags || []).find((x) => x.providerId === p.id && x.status === 'forfeit' && !x.forfeitApplied);
+    if (forfeitBag) {
+      bagForfeitEgp = bagRemaining(forfeitBag);
+      provOwes2 += bagForfeitEgp;
+    }
     const adjustmentsEgp = adjProviderShare + adjCashRefund;
-    const hasActivity = payable.length || held.length || packageDays || packageHoldDays || stayDue || bonusDue > 0 || carryoverDue > 0 || pendingAdj.length;
+    const hasActivity = payable.length || held.length || packageDays || packageHoldDays || stayDue || bonusDue > 0 || carryoverDue > 0 || pendingAdj.length || bagForfeitEgp > 0;
     if (!hasActivity) continue;
     const exists = (store.data.settlements || []).some((x) => x.providerId === p.id && x.weekKey === weekKey);
     if (exists) continue;
     const totals = {
       appOwesProviderEgp: appOwes2, providerOwesAppEgp: provOwes2,
+      bagInstallmentEgp, bagForfeitEgp,
+      bagRemainingEgp: bag ? Math.max(0, bagRemaining(bag) - bagInstallmentEgp) : 0,
+      bagId: bag ? bag.id : (forfeitBag ? forfeitBag.id : null),
       volumeBonusEgp: bonusDue, volumeBonusMonth: key, volumeBonusPaidCumulative: (vbDue.paidEgp || 0) + bonusDue,
       volumeBonusCarryoverEgp: carryoverDue, volumeBonusCarryoverMonth: carryoverMonth,
       stayBonusEgp: stayDue,
@@ -586,6 +775,18 @@ function generateSettlements() {
     // settlement paid (POST /api/admin/settlements/:id/mark-paid).
     const rec = { id: newId('stl'), providerId: p.id, weekKey, generatedAt: nowIso(), totals, paidAt: null, paidBy: null, paidRef: null };
     store.data.settlements.push(rec);
+    // v2.1.14 — record the bag installment / forfeit on the bag itself
+    // (paidEgp, installments ledger, paid-off transition).
+    if (bag && bagInstallmentEgp > 0) {
+      bag.paidEgp = (bag.paidEgp || 0) + bagInstallmentEgp;
+      bag.installments = bag.installments || [];
+      bag.installments.push({ weekKey, amountEgp: bagInstallmentEgp, settlementId: rec.id, at: nowIso() });
+      if (bagRemaining(bag) <= 0) { bag.status = 'paid'; bag.paidAt = nowIso(); }
+    }
+    if (forfeitBag && bagForfeitEgp > 0) {
+      forfeitBag.forfeitApplied = true;
+      forfeitBag.forfeitSettlementId = rec.id;
+    }
     // Mark what this record settled so a later week never pays it again.
     for (const b of payable) { b.settledWeekKey = weekKey; b.settledAt = nowIso(); }
     for (const { rel } of payableRels) { rel.settledWeekKey = weekKey; rel.settledAt = nowIso(); }
@@ -776,18 +977,48 @@ function activePromo() {
 function effectiveCommissionPct(tier) {
   const promo = activePromo();
   if (promo) return promo.commissionPct;
+  // v2.1.14 — volume-stepped schedule at the CURRENT band (launch
+  // 30/25/20 until the band steps down). Packages never use this —
+  // they always pay the fixed steady rate (packageCommissionPct).
+  const band = cat.COMMISSION_SCHEDULE[currentCommissionBand()];
+  if (typeof tier !== 'string' || !Object.hasOwn(cat.TIERS, tier)) return band.rates.Starter;
+  return band.rates[tier];
+}
+
+// v2.1.14 — volume-stepped commission (owner decision 29 Nov 2026).
+// The current band lives in data.commissionBand.index (default 0 =
+// launch). The band also selects the phase price list for new bookings.
+function currentCommissionBand() {
+  const i = store.data.commissionBand && store.data.commissionBand.index;
+  return Number.isInteger(i) && i >= 0 && i < cat.COMMISSION_SCHEDULE.length ? i : 0;
+}
+function commissionBandState() {
+  const idx = currentCommissionBand();
+  const band = cat.COMMISSION_SCHEDULE[idx];
+  return {
+    index: idx, name: band.name, nameAr: band.nameAr, nameEn: band.nameEn,
+    rates: { ...band.rates }, minVolume: band.minVolume,
+    schedule: cat.COMMISSION_SCHEDULE.map((b) => ({ name: b.name, nameAr: b.nameAr, nameEn: b.nameEn, minVolume: b.minVolume, rates: { ...b.rates } })),
+    lastReviewMonth: (store.data.commissionBand && store.data.commissionBand.lastReviewMonth) || null,
+    history: (store.data.commissionBand && store.data.commissionBand.history) || [],
+  };
+}
+// v2.1.14 — monthly packages ALWAYS pay the fixed steady rate
+// (TIERS 15/12/8) from day one, whatever the current band is (§9).
+function packageCommissionPct(tier) {
   if (typeof tier !== 'string' || !Object.hasOwn(cat.TIERS, tier)) return cat.TIERS.Starter.commission_pct;
   return cat.TIERS[tier].commission_pct;
 }
 
 // ---------------------------------------------------------------- v2.1.4 — launch-month shift offer
-// (owner-approved 26 Nov 2026, «أيوه، اعتمدها كده»): while active,
-// single-day shift12/shift24 bookings are offered at 500 / 850 but the
-// provider is paid as if the price were 700 / 1,200
-// (cat.LAUNCH_OFFER_REFERENCE). The app funds the difference as a launch
-// cost. Default OFF — the admin enables it at launch
-// (POST /api/admin/launch-offer). An expired setting is inactive (the
-// sweep clears it), exactly like the promo-month override above.
+// (owner-approved 26 Nov 2026). SUPERSEDED v2.1.14 by the launch price
+// list: single shifts are now 850 / 1,150, so the old 500 / 850 patient
+// price and the 700 / 1,200 provider reference no longer exist. The
+// reference (cat.LAUNCH_OFFER_REFERENCE) now EQUALS the launch prices,
+// so the offer is a harmless no-op (topup = 0) even if an admin enables
+// it by mistake. Default OFF (POST /api/admin/launch-offer). An expired
+// setting is inactive (the sweep clears it), exactly like the promo-month
+// override above.
 function activeLaunchOffer() {
   const stored = store.data.launchOffer;
   if (!stored || stored.active !== true) return null;
@@ -795,14 +1026,15 @@ function activeLaunchOffer() {
   return { active: true, until: stored.until || null, setAt: stored.setAt || null };
 }
 // Reference total for a launch-offer shift booking: the amount actually
-// paid, with the single-day base price replaced by its 700/1,200
-// reference. The distance fee (if any) is unchanged, so with no distance
-// fee the reference is exactly 700 / 1,200. Returns null for services
-// the offer never covers (everything except shift12/shift24).
+// paid, with the single-day base price replaced by its reference. The
+// distance fee (if any) is unchanged. Uses the booking's OWN locked
+// baseEgp (phase price at booking time), not the live catalog price.
+// Returns null for services the offer never covers (everything except
+// shift12/shift24). v2.1.14: reference == launch price, so topup = 0.
 function launchOfferReferenceFor(booking) {
   const refBase = cat.LAUNCH_OFFER_REFERENCE[booking.serviceCode];
   if (refBase == null) return null;
-  const base = cat.SERVICES[booking.serviceCode]?.price_egp;
+  const base = typeof booking.baseEgp === 'number' ? booking.baseEgp : cat.SERVICES[booking.serviceCode]?.price_egp;
   if (base == null) return null;
   return booking.amountEgp + (refBase - base);
 }
@@ -836,6 +1068,65 @@ function volumeBonusFor(providerId, key) {
   };
 }
 
+// v2.1.14 — monthly volume for the commission band: released visits in
+// a calendar month. Individual bookings count 1 each (kind 'npwt' counts
+// 1 — one booking); a monthly package counts its RELEASED DAYS (each
+// released day is one visit — the package booking itself is not a visit).
+// Refunded bookings drop out by status, exactly like monthlyCases.
+function monthlyVolume(key) {
+  let n = 0;
+  for (const b of Object.values(store.data.bookings)) {
+    if (b.kind === 'package') {
+      for (const rel of (b.packageDayReleases || [])) {
+        if (rel.releasedAt && rel.releasedAt.slice(0, 7) === key) n += rel.days || 0;
+      }
+      continue;
+    }
+    if ((b.status === 'released' || b.status === 'auto_released') && b.releasedAt && b.releasedAt.slice(0, 7) === key) n += 1;
+  }
+  return n;
+}
+function prevMonthKey(key) {
+  const [y, m] = key.split('-').map(Number);
+  const d = new Date(Date.UTC(y, m - 2, 1));
+  return d.toISOString().slice(0, 7);
+}
+// v2.1.14 — monthly commission-band review (owner rule §6): look at the
+// TWO completed months before the current month; the highest band whose
+// threshold BOTH months reached is the qualified band. Step DOWN (index
+// up) to it if higher than current; NEVER step back up. The step also
+// switches the phase price list for NEW bookings (priceBooking reads the
+// live band). Audited + admin notified on every step.
+function reviewCommissionBand(source) {
+  const cur = monthKey();
+  const m1 = prevMonthKey(cur);
+  const m2 = prevMonthKey(m1);
+  const v1 = monthlyVolume(m1);
+  const v2 = monthlyVolume(m2);
+  const both = Math.min(v1, v2);
+  let qualified = 0;
+  cat.COMMISSION_SCHEDULE.forEach((b, i) => { if (both >= b.minVolume) qualified = i; });
+  const current = currentCommissionBand();
+  const result = { month: cur, months: [{ month: m1, volume: v1 }, { month: m2, volume: v2 }], qualifiedBand: qualified, fromBand: current, stepped: false, source: source || 'sweep' };
+  if (qualified > current) {
+    store.data.commissionBand.index = qualified;
+    store.data.commissionBand.history = store.data.commissionBand.history || [];
+    store.data.commissionBand.history.push({ month: cur, from: current, to: qualified, months: result.months, source: result.source, at: nowIso() });
+    result.stepped = true;
+    result.toBand = qualified;
+    store.audit('commission.band_stepped', 'admin', { month: cur, from: current, to: qualified, months: result.months, source: result.source });
+    notifyAdmin({
+      type: 'commission_band_changed',
+      titleAr: 'انخفضت العمولة — مرحلة جديدة', titleEn: 'Commission stepped down — new phase',
+      bodyAr: `وصل حجم التطبيق ${both} زيارة/شهر في شهرين متتاليين، فانخفضت العمولة إلى ${cat.COMMISSION_SCHEDULE[qualified].rates.Starter}/${cat.COMMISSION_SCHEDULE[qualified].rates.Pro}/${cat.COMMISSION_SCHEDULE[qualified].rates.Elite} وطُبّقت قائمة أسعار المرحلة الجديدة على الحجوزات الجديدة.`,
+      bodyEn: `Volume reached ${both} visits/month for two consecutive months — commission stepped down to ${cat.COMMISSION_SCHEDULE[qualified].rates.Starter}/${cat.COMMISSION_SCHEDULE[qualified].rates.Pro}/${cat.COMMISSION_SCHEDULE[qualified].rates.Elite} and the new phase price list applies to new bookings.`,
+      data: { band: qualified },
+    });
+  }
+  store.data.commissionBand.lastReviewMonth = cur;
+  return result;
+}
+
 // Loyalty vouchers -------------------------------------------------------
 // Expire vouchers past their date (called by the sweep and on read).
 function expireVouchers() {
@@ -857,25 +1148,17 @@ function completedPaidVisits(patientPhone) {
   ).length;
 }
 // Every 4th completed paid visit issues one 50 EGP voucher.
+// v2.1.14 — the count covers LOYALTY vouchers only (kind 'loyalty' or
+// legacy vouchers without a kind); referral credits (kind 'referral')
+// must never suppress a loyalty voucher the patient earned.
 function maybeIssueVouchers(patientPhone) {
   const completed = completedPaidVisits(patientPhone);
   const earned = Math.floor(completed / cat.VOUCHER_EVERY_N_VISITS);
-  const issued = (store.data.vouchers || []).filter((v) => v.patientPhone === patientPhone).length;
+  const issued = (store.data.vouchers || []).filter((v) => v.patientPhone === patientPhone && (!v.kind || v.kind === 'loyalty')).length;
   const toIssue = earned - issued;
   if (toIssue <= 0) return [];
-  const now = new Date();
   const made = [];
-  for (let i = 0; i < toIssue; i++) {
-    const v = {
-      id: newId('vou'), patientPhone, amountEgp: cat.VOUCHER_AMOUNT_EGP,
-      issuedAt: now.toISOString(),
-      expiresAt: new Date(now.getTime() + cat.VOUCHER_VALID_DAYS * 24 * 60 * 60 * 1000).toISOString(),
-      minBookingEgp: cat.VOUCHER_MIN_BOOKING_EGP, status: 'active',
-      sourceBookingId: null, usedBookingId: null, usedAt: null,
-    };
-    store.data.vouchers.push(v);
-    made.push(v);
-  }
+  for (let i = 0; i < toIssue; i++) made.push(issueVoucher(patientPhone, 'loyalty', null));
   store.audit('voucher.issued', patientPhone, { count: made.length, completedPaidVisits: completed, voucherIds: made.map((v) => v.id) });
   return made;
 }
@@ -1135,7 +1418,10 @@ function recomputeRatingAvg(p) {
 // is exactly the app share, as before. Packages have no vouchers, so
 // their net is always the release app share.
 function cashNetEgp(b) {
-  return ((b.amountEgp || 0) - (b.providerShareEgp || 0)) - (b.voucherDiscountEgp || 0);
+  // v2.1.14 — the provider collected amountPayableEgp (total − voucher
+  // − first-visit discount) in cash; the app-funded discounts are NOT
+  // the provider's money, so they are subtracted here too.
+  return ((b.amountEgp || 0) - (b.providerShareEgp || 0)) - (b.voucherDiscountEgp || 0) - (b.firstVisitDiscountEgp || 0);
 }
 function releaseBooking(b, mode) {
   const total = b.amountEgp;
@@ -1198,9 +1484,12 @@ function releaseBooking(b, mode) {
       store.audit('bonus.earned', p.id, { bookingId: b.id, month: key, cases: vb.cases, bonusEgp: vb.bonusEgp, title: vb.title, paused: vb.paused });
     }
   }
-  store.audit('escrow.released', b.providerId || 'system', { bookingId: b.id, mode, totalEgp: total, appShareEgp: b.appShareEgp, providerShareEgp: b.providerShareEgp, voucherDiscountEgp: b.voucherDiscountEgp || 0, launchOffer: offerRef != null, launchOfferTopupEgp: b.launchOfferTopupEgp || 0 });
+  store.audit('escrow.released', b.providerId || 'system', { bookingId: b.id, mode, totalEgp: total, appShareEgp: b.appShareEgp, providerShareEgp: b.providerShareEgp, voucherDiscountEgp: b.voucherDiscountEgp || 0, firstVisitDiscountEgp: b.firstVisitDiscountEgp || 0, launchOffer: offerRef != null, launchOfferTopupEgp: b.launchOfferTopupEgp || 0 });
   // Loyalty voucher: every 4th completed paid visit issues one.
   if (b.patientPhone) maybeIssueVouchers(b.patientPhone);
+  // v2.1.14 — referral reward: the referred patient's FIRST released
+  // booking pays 50 EGP credit to both sides (once per referral).
+  if (b.patientPhone) maybeIssueReferralVouchers(b.patientPhone, b.id);
   store.save();
 }
 // v2.1.0 — notification helpers for the sweep (Africa/Cairo calendar:
@@ -1358,8 +1647,18 @@ async function sweepAutoRelease() {
   if (packageDaysReleased.length) changed = true;
   const settlementsMade = generateSettlements();
   if (settlementsMade.length) changed = true;
+  // v2.1.14 — monthly commission-band review (once per calendar month,
+  // gated on lastReviewMonth): evaluate the two completed months and step
+  // the band down if both cleared the next threshold. Never steps up.
+  // Lives here (not in the HTTP handler) so the in-process interval
+  // sweep runs it too.
+  let commissionReview = null;
+  if ((store.data.commissionBand && store.data.commissionBand.lastReviewMonth) !== monthKey()) {
+    commissionReview = reviewCommissionBand('sweep');
+    changed = true;
+  }
   if (released.length || overdue.length || changed) store.save();
-  return { released, overdue, notificationsSent, smsSent: fb.sent, smsFallbackAttempted: fb.attempted, settlementsGenerated: settlementsMade.length, packageDaysReleased: packageDaysReleased.length };
+  return { released, overdue, notificationsSent, smsSent: fb.sent, smsFallbackAttempted: fb.attempted, settlementsGenerated: settlementsMade.length, packageDaysReleased: packageDaysReleased.length, commissionReview };
 }
 
 // ---------------------------------------------------------------- bootstrap
@@ -1372,7 +1671,11 @@ router.get('/bootstrap', (req, res) => {
     .filter((s) => s.price_egp != null)
     .map((s) => ({
       id: s.code, code: s.code, name_en: s.name_en, name_ar: s.name_ar,
-      price: s.price_egp, price_egp: s.price_egp,
+      // v2.1.14 — prices are PHASE-aware: the live commission band
+      // selects the phase price list (§8). The assistant has no flat
+      // price (bands below); its phase price overrides all bands.
+      price: cat.servicePriceEgp(s.code, { phaseIndex: currentCommissionBand() }),
+      price_egp: cat.servicePriceEgp(s.code, { phaseIndex: currentCommissionBand() }),
       // v2.1.0 — risk tier (owner refinement 26 Nov 2026): 'high' services
       // need a doctor's order to book and a verified nurse to accept.
       riskLevel: s.riskLevel || 'standard',
@@ -1387,6 +1690,13 @@ router.get('/bootstrap', (req, res) => {
       includes_ar: s.includes_ar || undefined,
       includes_en: s.includes_en || undefined,
     }));
+  // v2.1.14 — the assistant has no flat price (priced by experience
+  // band): expose its PHASE-aware band prices here so the web never
+  // hard-codes them. Same band order as the web FALLBACK.
+  const assistantTiers = cat.SERVICES.assistant.experience_bands.map((b) => ({
+    min_years: b.min_years, max_years: b.max_years, label: b.label,
+    price: cat.servicePriceEgp('assistant', { experienceYears: b.min_years, phaseIndex: currentCommissionBand() }),
+  }));
   const touristMap = { tourist_doctor: 'doctor', tourist_iv: 'iv', tourist_dressing: 'dressing', tourist_nurse: 'nurse' };
   const tourist = Object.values(cat.TOURIST_SERVICES).map((s) => ({
     id: touristMap[s.code] || s.code, code: s.code, name_en: s.name_en, name_ar: s.name_ar, usd: s.usd, eur: s.eur,
@@ -1395,6 +1705,11 @@ router.get('/bootstrap', (req, res) => {
   res.json({
     app: 'Shifa Care', city: 'El Quseir', currency: 'EGP',
     services,
+    assistantTiers,
+    // v2.1.14 — volume-stepped commission (owner decision 29 Nov 2026):
+    // the full schedule is published to providers from day one; the
+    // current band also selects the phase price list above.
+    commission: commissionBandState(),
     tourist_services: Object.values(cat.TOURIST_SERVICES),
     tourist,
     tourist_urgent_extra: cat.TOURIST_URGENT_EXTRA,
@@ -1451,10 +1766,21 @@ router.get('/bootstrap', (req, res) => {
     },
     // v2.0.9 — active promo-month override (commission %, no secrets).
     promo: (() => { const pr = activePromo(); return pr ? { active: true, commissionPct: pr.commissionPct, until: pr.until || null } : { active: false, commissionPct: null, until: null }; })(),
-    // v2.1.4 — launch-month shift offer (owner-approved 26 Nov 2026):
-    // single shifts at 500/850, provider paid on the 700/1,200
-    // reference. Default OFF until the admin enables it at launch.
+    // v2.1.4 — launch-month shift offer. SUPERSEDED v2.1.14 by the
+    // launch price list (shifts are 850/1,150 now): the reference equals
+    // the launch prices, so the offer is a no-op (topup 0) even if
+    // enabled. Default OFF until the admin enables it at launch.
     launchOffer: (() => { const lo = activeLaunchOffer(); return lo ? { active: true, until: lo.until || null } : { active: false, until: null }; })(),
+    // v2.1.14 — first-visit discount + referral credit (owner-approved
+    // 29 Nov 2026). Default OFF until the admin enables them at
+    // launch; the client shows them ONLY when active.
+    offers: {
+      firstVisit: (() => { const o = activeFirstVisitOffer(); return o ? { active: true, until: o.until || null, discountPct: cat.FIRST_VISIT_DISCOUNT_PCT, capEgp: cat.FIRST_VISIT_DISCOUNT_CAP_EGP } : { active: false, until: null, discountPct: cat.FIRST_VISIT_DISCOUNT_PCT, capEgp: cat.FIRST_VISIT_DISCOUNT_CAP_EGP }; })(),
+      referral: (() => { const o = activeReferralOffer(); return o ? { active: true, until: o.until || null, creditEgp: cat.REFERRAL_CREDIT_EGP, minBookingEgp: cat.VOUCHER_MIN_BOOKING_EGP } : { active: false, until: null, creditEgp: cat.REFERRAL_CREDIT_EGP, minBookingEgp: cat.VOUCHER_MIN_BOOKING_EGP }; })(),
+    },
+    // v2.1.14 (item 11) — city switcher: id, names, available /
+    // comingSoon, ambulance numbers per city (123 is primary in both).
+    cities: cat.CITIES,
     // v2.1.7 — latest published APK for the in-app update checker.
     // Empty (code 0, no URL) until a release is published — the app
     // treats that as "no update available".
@@ -1509,7 +1835,7 @@ router.get('/me/vouchers', requireAuth, (req, res) => {
   const phone = req.user.phone;
   const list = (store.data.vouchers || []).filter((v) => v.patientPhone === phone);
   const completed = completedPaidVisits(phone);
-  const pub = (v) => ({ id: v.id, amountEgp: v.amountEgp, issuedAt: v.issuedAt, expiresAt: v.expiresAt, minBookingEgp: v.minBookingEgp, status: v.status, usedBookingId: v.usedBookingId || null, usedAt: v.usedAt || null });
+  const pub = (v) => ({ id: v.id, kind: v.kind || 'loyalty', amountEgp: v.amountEgp, issuedAt: v.issuedAt, expiresAt: v.expiresAt, minBookingEgp: v.minBookingEgp, status: v.status, usedBookingId: v.usedBookingId || null, usedAt: v.usedAt || null });
   res.json({
     vouchers: list.filter((v) => v.status === 'active').map(pub),
     used: list.filter((v) => v.status === 'used').map(pub),
@@ -1520,6 +1846,21 @@ router.get('/me/vouchers', requireAuth, (req, res) => {
     voucherAmountEgp: cat.VOUCHER_AMOUNT_EGP,
     voucherValidDays: cat.VOUCHER_VALID_DAYS,
     voucherMinBookingEgp: cat.VOUCHER_MIN_BOOKING_EGP,
+  });
+});
+
+// v2.1.14 — the patient's own referral code (+ whether they were
+// referred and whether the reward was paid). A code is generated
+// lazily for accounts created before v2.1.14.
+router.get('/me/referral', requireAuth, (req, res) => {
+  const u = store.data.users[req.user.phone];
+  if (!u) return res.status(404).json({ error: 'not_found', message: 'Account not found.' });
+  if (!u.referralCode) { u.referralCode = makeReferralCode(); store.save(); }
+  res.json({
+    referralCode: u.referralCode, referredBy: u.referredBy || null, referralRewarded: !!u.referralRewarded,
+    firstVisitDiscountUsed: !!u.firstVisitDiscountUsed,
+    referralOffer: (() => { const o = activeReferralOffer(); return o ? { active: true, until: o.until || null, creditEgp: cat.REFERRAL_CREDIT_EGP, minBookingEgp: cat.VOUCHER_MIN_BOOKING_EGP } : { active: false, until: null, creditEgp: cat.REFERRAL_CREDIT_EGP, minBookingEgp: cat.VOUCHER_MIN_BOOKING_EGP }; })(),
+    firstVisitOffer: (() => { const o = activeFirstVisitOffer(); return o ? { active: true, until: o.until || null, discountPct: cat.FIRST_VISIT_DISCOUNT_PCT, capEgp: cat.FIRST_VISIT_DISCOUNT_CAP_EGP } : { active: false, until: null, discountPct: cat.FIRST_VISIT_DISCOUNT_PCT, capEgp: cat.FIRST_VISIT_DISCOUNT_CAP_EGP }; })(),
   });
 });
 
@@ -2503,14 +2844,28 @@ router.post('/auth/register', (req, res) => {
     return res.status(429).json({ error: 'rate_limited', message: 'Too many registration attempts for this number. Try again later.' });
   }
   const userRec = { phone, createdAt: nowIso(), passwordHash: hashPassword(password), passwordSetAt: nowIso(), mustChangePassword: false, devices: [] };
+  // v2.1.14 — referral: every user gets a unique referral code; a code
+  // supplied at registration links the new patient to the referrer
+  // (only while the referral offer is active; self-referral ignored).
+  // The reward itself is paid when the referred patient's FIRST
+  // booking is released (see maybeIssueReferralVouchers).
+  userRec.referralCode = makeReferralCode();
+  userRec.referredBy = null;
+  userRec.referralRewarded = false;
+  userRec.firstVisitDiscountUsed = false;
+  const suppliedCode = String(req.body?.referralCode || '').trim().toUpperCase();
+  if (suppliedCode && activeReferralOffer()) {
+    const owner = Object.values(store.data.users).find((u) => u.referralCode === suppliedCode);
+    if (owner && owner.phone !== phone) userRec.referredBy = owner.phone;
+  }
   store.data.users[phone] = userRec;
   recordTermsAcceptance(phone);
   const tokens = issueTokens({ phone, role: 'patient', providerId: null }, undefined, { refreshTtlDays: 30, authMethod: 'password' });
   const { isNewDevice, deviceId } = recordDevice(userRec, req);
-  store.audit('auth.registered', phone, { role: 'patient', authMethod: 'password', newDevice: isNewDevice, deviceId: deviceId.slice(0, 24) });
+  store.audit('auth.registered', phone, { role: 'patient', authMethod: 'password', newDevice: isNewDevice, deviceId: deviceId.slice(0, 24), referredBy: userRec.referredBy });
   warnNewDevice(phone, userRec, isNewDevice);
   store.save();
-  res.status(201).json({ ...tokens, token: tokens.accessToken, role: 'patient', providerId: null, phone, authMethod: 'password', newDevice: isNewDevice, requiresPassword: false, requiresPasswordChange: false });
+  res.status(201).json({ ...tokens, token: tokens.accessToken, role: 'patient', providerId: null, phone, authMethod: 'password', newDevice: isNewDevice, requiresPassword: false, requiresPasswordChange: false, referralCode: userRec.referralCode, referredBy: userRec.referredBy });
 });
 
 // POST /api/auth/set-password { password } — the logged-in user chooses
@@ -2567,6 +2922,15 @@ router.post('/auth/logout', requireAuth, (req, res) => {
 // Normalizes the web frontend's field names to the server's canonical ones.
 // Client-sent totals/fees are IGNORED — the server always recomputes prices.
 const ASSISTANT_BAND_YEARS = { asst_lt2: 1, asst_2_4: 3.5, asst_5_9: 7, asst_10p: 12 };
+// v2.1.14 (item 11) — city: 'el-quseir' | 'hurghada'. Missing/empty
+// -> the default (El Quseir); unknown -> null (validateBookingInput
+// rejects it with 400; the provider-registration handler rejects it
+// the same way). Old records without a city read as the default.
+function validCityInput(v) {
+  if (v == null || String(v).trim() === '') return cat.DEFAULT_CITY;
+  const c = String(v).toLowerCase().trim();
+  return cat.isValidCity(c) ? c : null;
+}
 function normalizeBookingBody(raw) {
   const b = { ...(raw || {}) };
   b.patientName = b.patientName || b.name;
@@ -2591,11 +2955,15 @@ function normalizeBookingBody(raw) {
   b.policyNo = b.policyNo || b.policyNumber || null;
   b.passportNo = b.passportNo || b.passportNumber || null;
   b.payerRole = b.payerRole || null;
+  b.city = validCityInput(b.city); // v2.1.14 (item 11) — null when unknown (rejected by validateBookingInput)
   if (Array.isArray(b.certificates)) b.certificates = b.certificates.map((c) => (typeof c === 'string' ? c : c.name)).filter(Boolean);
   return b;
 }
 function priceBooking({ serviceCode, experienceYears, distanceKm, hotelId, transport }) {
-  const base = cat.servicePriceEgp(serviceCode, { experienceYears });
+  // v2.1.14 — prices are phase-aware: the live commission band selects
+  // the phase price list (§8); already-held bookings keep their locked
+  // amount, only NEW bookings price at the current phase.
+  const base = cat.servicePriceEgp(serviceCode, { experienceYears, phaseIndex: currentCommissionBand() });
   if (base == null) return { error: 'Unknown service or missing experienceYears for assistant.' };
   let distance = distanceKm;
   let hotel = null;
@@ -2631,6 +2999,7 @@ function validateBookingInput(b) {
   // do not send locMode are unaffected).
   if (b.locMode === 'home' && (!b.address || !String(b.address).trim())) return { status: 400, error: 'validation_error', message: 'address is required for a home visit (locMode=home).' };
   if (b.triage && b.triage.dangerSigns !== undefined && !Array.isArray(b.triage.dangerSigns)) return { status: 400, error: 'validation_error', message: 'triage.dangerSigns must be an array.' };
+  if (b.city == null) return { status: 400, error: 'validation_error', message: "city must be 'el-quseir' or 'hurghada'." };
   return null;
 }
 function validatePreferredProvider(b) {
@@ -2710,8 +3079,12 @@ router.post('/bookings', requireAuth, requireRole('patient'), (req, res) => {
   // v2.1.13: the client may decline the voucher (useVoucher=false);
   // by default it applies.
   const vou = b.useVoucher === false ? null : findVoucher(req.user.phone, priced.totalEgp);
+  // v2.1.14 — first-visit discount: 20% (max 50 EGP) off a brand-new
+  // patient's first local booking, app-funded, provider paid on the
+  // FULL price (see sharesFor). Applied once per patient.
+  const firstVisitDiscountEgp = firstVisitDiscountFor(req.user.phone, priced.totalEgp);
   const booking = {
-    id, kind: 'standard', patientPhone: req.user.phone, patientName: capStr(b.patientName, 120),
+    id, kind: 'standard', city: b.city || cat.DEFAULT_CITY, patientPhone: req.user.phone, patientName: capStr(b.patientName, 120),
     serviceCode: b.serviceCode, serviceName: cat.SERVICES[b.serviceCode].name_en,
     category: cat.SERVICES[b.serviceCode].category || 'nursing',
     riskLevel: cat.SERVICES[b.serviceCode].riskLevel || 'standard',
@@ -2723,7 +3096,8 @@ router.post('/bookings', requireAuth, requireRole('patient'), (req, res) => {
     // is pass-through, kept in full by the provider.
     commissionBaseEgp: priced.baseEgp, passThroughEgp: priced.distanceFeeEgp,
     voucherId: vou ? vou.id : null, voucherDiscountEgp: vou ? vou.amountEgp : 0,
-    amountPayableEgp: vou ? priced.totalEgp - vou.amountEgp : priced.totalEgp,
+    firstVisitDiscountEgp,
+    amountPayableEgp: priced.totalEgp - (vou ? vou.amountEgp : 0) - firstVisitDiscountEgp,
     distanceKm: priced.distanceKm, distanceBand: priced.band, distanceEstimate: true,
     transport: b.transport || 'none', hotelId: b.hotelId || null,
     currency: 'EGP', amountForeign: null, fxRate: null,
@@ -2757,7 +3131,11 @@ router.post('/bookings', requireAuth, requireRole('patient'), (req, res) => {
   attachReceipt(booking, receiptParsed);
   store.data.bookings[id] = booking;
   if (vou) { vou.status = 'used'; vou.usedAt = nowIso(); vou.usedBookingId = id; }
-  store.audit('booking.created', req.user.phone, { bookingId: id, serviceCode: b.serviceCode, totalEgp: booking.amountEgp, voucherId: booking.voucherId, voucherDiscountEgp: booking.voucherDiscountEgp, receipt: booking.receipt ? booking.receipt.status : null });
+  if (firstVisitDiscountEgp > 0) {
+    const userRec = store.data.users[req.user.phone];
+    if (userRec) userRec.firstVisitDiscountUsed = true;
+  }
+  store.audit('booking.created', req.user.phone, { bookingId: id, serviceCode: b.serviceCode, totalEgp: booking.amountEgp, voucherId: booking.voucherId, voucherDiscountEgp: booking.voucherDiscountEgp, firstVisitDiscountEgp, receipt: booking.receipt ? booking.receipt.status : null });
   if (cat.isHighRiskService(b.serviceCode)) store.audit('booking.high_risk_consent', req.user.phone, { bookingId: id, serviceCode: b.serviceCode });
   recordTermsAcceptance(req.user.phone);
   store.save();
@@ -3087,8 +3465,25 @@ router.post('/bookings/:id/cash-collected', requireAuth, requireRole('provider')
 // notifications + SMS fallback pass).
 router.post('/jobs/sweep', requireAdmin, async (req, res) => {
   const result = await sweepAutoRelease();
-  store.audit('jobs.sweep', req.user.phone, result);
-  res.json({ ok: true, ...result });
+  // v2.1.14 — periodic ATS re-evaluation (at most once per provider
+  // per 6-month cycle; never bans anyone).
+  const reevaluated = runPeriodicReevaluation();
+  if (reevaluated.length) store.save();
+  // v2.1.14 — the monthly commission-band review runs inside
+  // sweepAutoRelease (result.commissionReview), so the interval sweep
+  // runs it too; the HTTP handler only reports it.
+  store.audit('jobs.sweep', req.user.phone, { ...result, reevaluated: reevaluated.length });
+  res.json({ ok: true, ...result, reevaluated: reevaluated.map((r) => ({ providerId: r.providerId, tier: r.tier, previousTier: r.previousTier, tierDropped: r.tierDropped })) });
+});
+
+// v2.1.14 — manual commission-band review (admin): force the monthly
+// review now (same rule as the sweep: two consecutive months above the
+// threshold to step down, never up). Returns the review + current state.
+router.post('/admin/commission/review', requireAdmin, (req, res) => {
+  const review = reviewCommissionBand('admin');
+  store.save();
+  store.audit('admin.commission_review', req.user.phone, { ...review });
+  res.json({ ok: true, review, commission: commissionBandState() });
 });
 
 // ------------------------------------------------------------------ v2.1.3
@@ -3318,7 +3713,9 @@ router.post('/package-requests/:id/accept', requireAuth, requireRole('patient'),
   if (!pkg) return bad(res, 409, 'The quoted package no longer exists.');
   if (!providerMeetsPackageLevel(p, pkg.level)) return bad(res, 409, `The assigned provider does not meet the ${packageLevelName(pkg.level)} level for this package.`);
   if (packageFamily(pkg) === 'tourist' && !touristCompatible(p)) return bad(res, 409, 'The assigned provider is not tourist-compatible (interview + in-app English test).');
-  const pct = effectiveCommissionPct(p.tier);
+  // v2.1.14 — packages ALWAYS pay the fixed steady rate (TIERS
+  // 15/12/8) from day one, whatever the current volume band is (§9).
+  const pct = packageCommissionPct(p.tier);
   const currency = r.quote.currency || r.currency || 'EGP';
   // v2.1.13 (L18): use the rate LOCKED at quote time (fall back to a
   // fresh lookup only for quotes written before v2.1.13).
@@ -3328,7 +3725,7 @@ router.post('/package-requests/:id/accept', requireAuth, requireRole('patient'),
   const startDate = r.startDate;
   const endDate = new Date(new Date(startDate + 'T00:00:00Z').getTime() + (cat.PACKAGE_DAYS + cat.PACKAGE_OFF_DAYS - 1) * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
   const b = {
-    id: newId('bk'), kind: 'package', serviceCode: pkg.code, serviceName: pkg.name_en,
+    id: newId('bk'), kind: 'package', city: (r.city || cat.DEFAULT_CITY), serviceCode: pkg.code, serviceName: pkg.name_en,
     category: pkg.category, riskLevel: 'standard',
     patientPhone: req.user.phone, patientName: r.patientName,
     providerId: r.quote.providerId, substituteProviderId: r.quote.substituteProviderId || null,
@@ -3630,23 +4027,39 @@ router.post('/providers/register', requireAuth, (req, res) => {
   const licenseNo = String(b.licenseNo || '');
   if (!validEgyptianNationalId(nationalId)) return bad(res, 400, 'nationalId must be a valid Egyptian national ID (14 digits: first digit 2 or 3, valid birthdate, governorate code 01–27 or 88).');
   if (!licenseNo || licenseNo.length < 4) return bad(res, 400, 'licenseNo required.');
+  // v2.1.14 — ATS hard gates (owner-approved 29 Nov 2026): the
+  // application is AUTO-REJECTED when any gate fails — qualification,
+  // licence, valid national ID, >=1 certificate. The 400 names the
+  // failed gates (error ats_gate_failed) so the client shows them.
+  // (National ID / licence failures above are the same gates in their
+  // older error shape; the qualification + certificate gates are new.)
+  const qualification = String(b.qualification || (b.cv && b.cv.qualification) || '').trim();
+  const gateFailed = [];
+  if (!qualification || qualification.length < 2) gateFailed.push({ gate: 'qualification', message: 'Nursing qualification is required.' });
+  const certCount = Array.isArray(b.certificates) ? b.certificates.filter((c) => (typeof c === 'string' ? c.trim() : (c && c.name ? String(c.name).trim() : ''))).length : 0;
+  if (certCount < 1) gateFailed.push({ gate: 'certificate', message: 'At least one certificate is required.' });
+  if (gateFailed.length) return res.status(400).json({ error: 'ats_gate_failed', message: 'This application does not pass the automatic ATS screening: ' + gateFailed.map((g) => g.message).join(' '), failedGates: gateFailed });
   // v2.1.13 (H17): a national ID / licence may belong to ONE provider.
   if (duplicateNationalId(nationalId, reregistering ? existing.id : null)) return res.status(409).json({ error: 'conflict', message: 'This national ID is already registered to another provider.' });
   if (duplicateLicense(licenseNo, reregistering ? existing.id : null)) return res.status(409).json({ error: 'conflict', message: 'This licence number is already registered to another provider.' });
   // Certificates / courses are metadata at registration ({name,
   // verified:false} until admin verifies them). The REAL files are
   // uploaded after registration via POST /api/me/documents (v2.1.2)
-  // and feed the algorithmic CV evaluation. A physio registration
-  // REQUIRES >=1 certificate entry.
+  // and feed the algorithmic CV evaluation. v2.1.14: an optional
+  // expiresAt per entry (ISO date) — an expired credential stops
+  // counting toward points until renewed (see points.js freshness).
+  const certEntry = (c) => {
+    if (typeof c === 'string') return { name: String(c).slice(0, 200), verified: false };
+    const e = { name: String(c.name || '').slice(0, 200), verified: false };
+    if (c.expiresAt && Number.isFinite(new Date(c.expiresAt).getTime())) e.expiresAt = new Date(c.expiresAt).toISOString();
+    return e;
+  };
   const certificates = Array.isArray(b.certificates)
-    ? b.certificates.map((c) => (typeof c === 'string' ? { name: String(c).slice(0, 200), verified: false } : { name: String(c.name || '').slice(0, 200), verified: false })).filter((c) => c.name).slice(0, 20)
+    ? b.certificates.map(certEntry).filter((c) => c.name).slice(0, 20)
     : [];
   const courses = Array.isArray(b.courses)
-    ? b.courses.map((c) => (typeof c === 'string' ? { name: String(c).slice(0, 200), verified: false } : { name: String(c.name || '').slice(0, 200), verified: false })).filter((c) => c.name).slice(0, 20)
+    ? b.courses.map(certEntry).filter((c) => c.name).slice(0, 20)
     : [];
-  if (providerType === 'physio' && certificates.length < 1) {
-    return res.status(400).json({ error: 'validation_error', message: 'Physiotherapy registration requires at least one certificate entry.' });
-  }
   const extraLanguages = Array.isArray(b.extraLanguages)
     ? b.extraLanguages.filter((l) => l && l.language).map((l) => ({ language: String(l.language).toLowerCase().slice(0, 5), certified: l.certified === true })).slice(0, 5)
     : [];
@@ -3663,16 +4076,21 @@ router.post('/providers/register', requireAuth, (req, res) => {
     // clear the rejection — but KEEP the interview record
     // (store.data.interviews + interviewStatus/Score/Points), the
     // joined date and the points history.
+    if (b.city == null) return bad(res, 400, "city must be 'el-quseir' or 'hurghada'.");
     Object.assign(existing, {
       name: b.name.trim().slice(0, 120), role: providerType, providerType,
+      city: b.city, // v2.1.14 (item 11) — provider's city; radar + lists filter by it
       status: 'pending', rejectionReason: null, rejectedAt: null,
       nationalIdHash: saltedSha256(nationalId), nationalIdLast4: nationalId.slice(-4),
       licenseHash: saltedSha256(licenseNo), licenseLast4: licenseNo.slice(-4),
       certificates, courses, languageCertificates, extraLanguages, claimedLanguages,
+      qualification, cv: { ...(existing.cv || {}), qualification },
       termsAcceptedVersion: config.termsVersion, termsAcceptedAt: nowIso(),
+      lastReevaluatedAt: nowIso(), // v2.1.14: new application restarts the 6-month clock
     });
     recordTermsAcceptance(req.user.phone);
     recomputeProviderPoints(existing);
+    existing.atsGates = atsGateCheck(existing);
     refreshCvEvaluation(existing);
     store.audit('provider.reregistered', req.user.phone, { providerId: existing.id, role: providerType, providerType });
     store.save();
@@ -3688,8 +4106,13 @@ router.post('/providers/register', requireAuth, (req, res) => {
     return res.status(200).json({ ...store.publicProvider(existing, { self: true, points: existing.points }), next: 'Take the 36-question interview: POST /api/providers/interview/start', tokens: { ...tokens, token: tokens.accessToken, role: 'provider', providerId: existing.id, phone: req.user.phone, authMethod } });
   }
   const id = newId('prov');
+  // v2.1.14 (item 11): the provider registers in a city; an unknown
+  // city is rejected (normalizeBookingBody already defaulted a missing
+  // city to El Quseir, so only an explicit unknown value reaches null).
+  if (b.city == null) return bad(res, 400, "city must be 'el-quseir' or 'hurghada'.");
   const p = {
     id, demo: false, phone: req.user.phone, name: b.name.trim().slice(0, 120), role: providerType, providerType,
+    city: b.city, // v2.1.14 (item 11)
     tier: 'Starter', status: 'pending',
     termsAcceptedVersion: config.termsVersion, termsAcceptedAt: nowIso(),
     warnings: [], suspended: false, suspendedUntil: null, suspendedReason: null, permanentBan: false,
@@ -3697,6 +4120,19 @@ router.post('/providers/register', requireAuth, (req, res) => {
     nationalIdHash: saltedSha256(nationalId), nationalIdLast4: nationalId.slice(-4),
     licenseHash: saltedSha256(licenseNo), licenseLast4: licenseNo.slice(-4),
     certificates, courses, languageCertificates, extraLanguages, claimedLanguages,
+    // v2.1.14 — ATS CV (structured): the qualification is a hard gate
+    // at registration; the rest of the CV is filled in the provider's
+    // CV form (POST /api/providers/me/cv) and feeds completeness.
+    qualification, cv: { qualification, experienceYears: null, workplace: null, summary: null, languages: claimedLanguages.slice() },
+    atsGates: null,
+    // v2.1.14 — the 6-month periodic re-evaluation clock starts at
+    // registration (the provider IS evaluated here: points are computed
+    // just below). Without this stamp the first sweep would treat the
+    // provider as overdue and re-evaluate immediately — wiping any
+    // manual tier the admin set minutes earlier (e.g. Elite for a
+    // launch-face nurse). Pre-v2.1.14 records keep null and get their
+    // one-time catch-up evaluation on the first sweep.
+    lastReevaluatedAt: nowIso(),
     languageBadges: {}, languageTests: {}, documents: [], cvEvaluation: null,
     verifiedCertificates: 0, // +5 points each (max 20) — set by admin certificate review
     interviewStatus: 'not_started', interviewScore: null, interviewPoints: 0,
@@ -3710,6 +4146,7 @@ router.post('/providers/register', requireAuth, (req, res) => {
   store.data.providersByPhone[req.user.phone] = id;
   recordTermsAcceptance(req.user.phone);
   recomputeProviderPoints(p);
+  p.atsGates = atsGateCheck(p);
   refreshCvEvaluation(p);
   store.audit('provider.registered', req.user.phone, { providerId: id, role: providerType, providerType });
   store.save();
@@ -3736,6 +4173,50 @@ router.get('/providers/me', requireAuth, requireRole('provider'), (req, res) => 
   res.json(store.publicProvider(p, { self: true, points: recomputeProviderPoints(p, { auditTier: false }) }));
 });
 
+// v2.1.14 — ATS CV: the structured CV form (the CV itself is ATS-
+// compatible by construction). The provider fills/updates it; the
+// server validates, stores it on the record, recomputes points +
+// ATS gates, and refreshes the algorithmic evaluation. Uploaded files
+// stay as EVIDENCE (POST /api/me/documents) — the CV fields are the
+// structured data the filter reads.
+router.post('/providers/me/cv', requireAuth, requireRole('provider'), (req, res) => {
+  const p = store.data.providers[req.user.providerId];
+  if (!p) return res.status(404).json({ error: 'not_found', message: 'Provider record not found.' });
+  const b = req.body || {};
+  const cv = { ...(p.cv || {}) };
+  if (b.qualification != null) {
+    const q = String(b.qualification).trim().slice(0, 120);
+    if (q.length < 2) return bad(res, 400, 'qualification must be at least 2 characters.');
+    cv.qualification = q; p.qualification = q;
+  }
+  if (b.experienceYears != null) {
+    const n = Number(b.experienceYears);
+    if (!Number.isFinite(n) || n < 0 || n > 60) return bad(res, 400, 'experienceYears must be 0–60.');
+    cv.experienceYears = Math.floor(n);
+  }
+  if (b.workplace != null) cv.workplace = String(b.workplace).trim().slice(0, 200) || null;
+  if (b.summary != null) cv.summary = String(b.summary).trim().slice(0, 1000) || null;
+  if (b.languages != null) {
+    if (!Array.isArray(b.languages)) return bad(res, 400, 'languages must be an array.');
+    cv.languages = [...new Set(b.languages.map((l) => String(l).toLowerCase().slice(0, 10)).filter(Boolean))].slice(0, 7);
+  }
+  p.cv = cv;
+  p.atsGates = atsGateCheck(p);
+  recomputeProviderPoints(p);
+  refreshCvEvaluation(p);
+  store.audit('provider.cv_updated', p.id, { qualification: !!cv.qualification, experienceYears: cv.experienceYears ?? null });
+  store.save();
+  res.json(store.publicProvider(p, { self: true, points: p.points }));
+});
+
+// v2.1.14 — the provider's own bag(s): active bag + history. The
+// admin manages bags from the admin panel (issue / return / forfeit).
+router.get('/providers/bag', requireAuth, requireRole('provider'), (req, res) => {
+  const pid = req.user.providerId;
+  const bags = (store.data.bags || []).filter((b) => b.providerId === pid).slice().reverse().map(publicBag);
+  res.json({ bags, active: bags.find((b) => b.status === 'active') || null });
+});
+
 router.get('/providers/radar', requireAuth, requireRole('provider'), (req, res) => {
   const p = store.data.providers[req.user.providerId];
   if (!p) return res.status(404).json({ error: 'not_found', message: 'Provider record not found.' });
@@ -3757,6 +4238,8 @@ router.get('/providers/radar', requireAuth, requireRole('provider'), (req, res) 
   const nowMs = Date.now();
   const held = Object.values(store.data.bookings)
     .filter((b) => b.status === 'held' && !b.providerId && (b.distanceKm ?? 99) <= maxKm
+      // v2.1.14 (item 11) — a provider sees only their own city's bookings.
+      && (b.city || 'el-quseir') === (p.city || 'el-quseir')
       // v2.1.0 — high-risk tier: nursing assistants never see high-risk
       // bookings on the radar (they cannot accept them — enforced at
       // accept time too). Nurses and doctors see everything.
@@ -3828,6 +4311,11 @@ router.post('/bookings/:id/accept', requireAuth, requireRole('provider'), (req, 
   if (b.category === 'physio' && p.providerType !== 'physio') {
     return res.status(403).json({ error: 'forbidden', message: 'Physiotherapy services can only be accepted by a physiotherapy specialist.' });
   }
+  // v2.1.14 (item 11) — a provider accepts only bookings in their own
+  // city (the radar hides other cities; this is the server-side gate).
+  if ((b.city || 'el-quseir') !== (p.city || 'el-quseir')) {
+    return res.status(403).json({ error: 'forbidden', message: 'This booking is in another city.' });
+  }
   // v2.0.8 — a suspended / banned provider cannot accept work.
   const blocked = providerBlocked(p);
   if (blocked) return res.status(403).json({ error: 'forbidden', message: blocked });
@@ -3853,11 +4341,12 @@ router.post('/bookings/:id/accept', requireAuth, requireRole('provider'), (req, 
   if (b.status !== 'held' || b.providerId) return bad(res, 409, `Booking cannot be accepted while status is ${b.status}.`);
   b.providerId = p.id;
   // v2.0.9 — commission is locked at accept time. An active promo month
-  // overrides the tier rate (e.g. 0%); otherwise the REVERSED tier rates
-  // apply (Starter 15% / Pro 12% / Elite 8%). Already-accepted bookings
-  // keep the commissionPct they locked in.
+  // overrides the tier rate (e.g. 0%); otherwise the VOLUME-STEPPED rate
+  // applies (v2.1.14: launch 30/25/20 at the current band — packages
+  // never use this, they pay the fixed 15/12/8). Already-accepted
+  // bookings keep the commissionPct they locked in.
   const promoNow = activePromo();
-  b.commissionPct = promoNow ? promoNow.commissionPct : cat.TIERS[p.tier].commission_pct;
+  b.commissionPct = promoNow ? promoNow.commissionPct : effectiveCommissionPct(p.tier);
   b.promoCommissionPct = promoNow ? promoNow.commissionPct : null;
   b.commissionTier = p.tier;
   // v2.1.4 — launch-month shift offer is locked at accept time, exactly
@@ -4148,9 +4637,18 @@ router.get('/providers/wallet', requireAuth, requireRole('provider'), (req, res)
   totals.stayBonusEgp = stayDue;
   if (stayDue > 0) totals.appOwesProviderEgp += stayDue;
   const buddy = p.buddyId ? store.data.providers[p.buddyId] : null;
+  // v2.1.14 (item 5) — the provider sees their own weekly settlements
+  // (newest first) with the bag lines, so a bag deduction is visible in
+  // their own ledger, not only in the admin panel.
+  const mySettlements = (store.data.settlements || []).filter((s) => s.providerId === p.id).slice().reverse().map((s) => ({ ...s, paid: !!s.paidAt }));
   res.json({
     providerId: p.id, tier: p.tier, commissionPct: effectiveCommissionPct(p.tier),
     commissionPctTier: cat.TIERS[p.tier].commission_pct,
+    // v2.1.14 — volume-stepped commission, published from day one: the
+    // full schedule + current band. Packages always pay the fixed tier
+    // rate (packageCommissionPct), never the stepped rate.
+    commission: commissionBandState(),
+    packageCommissionPct: packageCommissionPct(p.tier),
     points: pts,
     stayBonus: stay,
     buddy: buddy ? { id: buddy.id, name: buddy.name } : null,
@@ -4166,7 +4664,7 @@ router.get('/providers/wallet', requireAuth, requireRole('provider'), (req, res)
     suspended: !!p.suspended, permanentBan: !!p.permanentBan,
     warnings: p.warnings || [],
     note: 'Weekly settlement every Thursday (Uber-style ledger). If you collected cash by hand, the app share shows as "you owe the app" and is due on Thursday.',
-    ledger, totals,
+    ledger, totals, settlements: mySettlements,
   });
 });
 
@@ -4651,7 +5149,7 @@ router.post('/tourist-bookings', requireAuth, requireRole('patient'), (req, res)
   const vou = b.useVoucher === false ? null : findVoucher(req.user.phone, amountEgp);
   const voucherDiscountForeign = vou ? Math.round((vou.amountEgp / fx) * 100) / 100 : 0;
   const booking = {
-    id, kind: 'tourist', patientPhone: req.user.phone, patientName: capStr(b.patientName, 120),
+    id, kind: 'tourist', city: b.city || cat.DEFAULT_CITY, patientPhone: req.user.phone, patientName: capStr(b.patientName, 120),
     serviceCode: b.serviceCode, serviceName: svc.name_en, status: 'held',
     category: 'nursing', riskLevel: svc.riskLevel || 'standard',
     preferredProviderId: b.preferredProviderId || null,
@@ -4784,7 +5282,11 @@ function calculateNpwt(body) {
   const kitPrice = body?.kitPrice == null ? 300 : Number(body.kitPrice);
   if (!Number.isFinite(kitPrice) || kitPrice < 250 || kitPrice > 350) return { error: 'kitPrice must be 250–350 EGP (invoice price).' };
   const dressings = Math.ceil(days / 3);
-  const visitCost = dressings * 600; // specialist dressing visit
+  // v2.1.14 — NPWT dressing service price is phase-aware (650 launch,
+  // then 600/600/550/550); the kit/canister/rental are equipment
+  // pass-through at cost and never change with the phase.
+  const visitUnitEgp = cat.priceForPhase('npwt', currentCommissionBand());
+  const visitCost = dressings * visitUnitEgp; // specialist dressing visit
   const kitCost = dressings * kitPrice; // kit per dressing
   let rental;
   if (days <= 7) rental = 750;
@@ -4801,7 +5303,7 @@ function calculateNpwt(body) {
     serviceEgp: visitCost, equipmentEgp: rental + kitCost + canisterPrice,
     breakdown: {
       deviceRentalEgp: rental, rentalRule: days <= 7 ? '750/week' : days <= 15 ? '1000/15 days' : '1000/15 days + 750 per extra week',
-      visitsEgp: visitCost, visitUnitEgp: 600, visits: dressings,
+      visitsEgp: visitCost, visitUnitEgp: visitUnitEgp, visits: dressings,
       kitsEgp: kitCost, kitUnitEgp: kitPrice, kits: dressings,
       canisterEgp: canisterPrice, canisterNote: canisterFull ? 'Canister replaced because full — charged separately.' : 'Canister changed separately ONLY when full.',
     },
@@ -4814,7 +5316,7 @@ router.post('/npwt/calculate', requireAuth, (req, res) => {
   if (calc.error) return bad(res, 400, calc.error);
   res.json({
     ...calc,
-    reference: 'A single full dressing ≈ 1,100 EGP; a full 14-day course (5 dressings) ≈ 5,250–6,250 EGP.',
+    reference: 'A single full dressing ≈ 1,150 EGP; a full 14-day course (5 dressings) ≈ 5,250–6,250 EGP.',
     requiresDoctorOrder: true,
     doctorOrderProvided: req.body?.doctorOrderProvided === true,
     warning: req.body?.doctorOrderProvided === true ? null : 'A written doctor order (doctor name + order number) is required before starting NPWT, plus the safety checklist (foam count in/out, bleeding check, canister status) and a wound photo at every visit. Real NPWT device with true negative pressure only.',
@@ -4885,7 +5387,7 @@ router.post('/npwt/bookings', requireAuth, (req, res) => {
   // v2.1.13: the client may decline the voucher (useVoucher=false).
   const vou = b.useVoucher === false ? null : findVoucher(req.user.phone, totalEgp);
   const booking = {
-    id, kind: 'npwt', patientPhone: req.user.phone, patientName: capStr(b.patientName, 120),
+    id, kind: 'npwt', city: b.city || cat.DEFAULT_CITY, patientPhone: req.user.phone, patientName: capStr(b.patientName, 120),
     serviceCode: 'npwt', serviceName: 'NPWT — vacuum-assisted closure (real device only)', status: 'held',
     category: 'nursing', riskLevel: 'high',
     preferredProviderId: b.preferredProviderId || null,
@@ -4963,7 +5465,7 @@ router.post('/postop', requireAuth, requireRole('patient'), (req, res) => {
   // v2.1.13: the client may decline the voucher (useVoucher=false).
   const vou = b.useVoucher === false ? null : findVoucher(req.user.phone, priced.totalEgp);
   const booking = {
-    id, kind: 'postop', patientPhone: req.user.phone, patientName: capStr(b.patientName, 120),
+    id, kind: 'postop', city: b.city || cat.DEFAULT_CITY, patientPhone: req.user.phone, patientName: capStr(b.patientName, 120),
     serviceCode: 'postop', serviceName: cat.SERVICES.postop.name_en, status: 'held',
     category: 'nursing', riskLevel: 'standard',
     preferredProviderId: b.preferredProviderId || null,
@@ -5070,7 +5572,22 @@ router.get('/admin/dashboard', requireAdmin, (req, res) => {
     promo: promoNow ? { active: true, commissionPct: promoNow.commissionPct, until: promoNow.until || null, source: promoNow.source } : { active: false, commissionPct: null, until: null },
     promoMonthsUsed: store.data.promoMonths || {},
     // v2.1.4 — launch-month shift offer state (default OFF until launch).
+    // SUPERSEDED v2.1.14 — the offer is a no-op (reference == launch
+    // prices); kept for the toggle UI only.
     launchOffer: (() => { const lo = activeLaunchOffer(); return lo ? { active: true, until: lo.until || null, setAt: lo.setAt || null } : { active: false, until: null }; })(),
+    // v2.1.14 — first-visit discount + referral credit states.
+    firstVisitOffer: (() => { const o = activeFirstVisitOffer(); return o ? { active: true, until: o.until || null, setAt: o.setAt || null } : { active: false, until: null }; })(),
+    referralOffer: (() => { const o = activeReferralOffer(); return o ? { active: true, until: o.until || null, setAt: o.setAt || null } : { active: false, until: null }; })(),
+    // v2.1.14 — volume-stepped commission: current band + full schedule
+    // + the last two completed months' volumes + next band threshold.
+    commission: (() => {
+      const st = commissionBandState();
+      const cur = monthKey();
+      const m1 = prevMonthKey(cur);
+      const m2 = prevMonthKey(m1);
+      const next = cat.COMMISSION_SCHEDULE[st.index + 1] || null;
+      return { ...st, months: [{ month: m1, volume: monthlyVolume(m1) }, { month: m2, volume: monthlyVolume(m2) }], nextBand: next ? { index: st.index + 1, name: next.name, nameAr: next.nameAr, minVolume: next.minVolume, rates: { ...next.rates } } : null };
+    })(),
     doctors, doctorsCount: doctors.length,
     medicalFileInterestCount: (store.data.medicalFileInterest || {}).count || 0,
     settlementsCount: (store.data.settlements || []).length,
@@ -5251,7 +5768,9 @@ router.get('/admin/export', requireAdmin, (req, res) => {
 });
 
 router.get('/admin/providers', requireAdmin, (req, res) => {
-  res.json(Object.values(store.data.providers).map((p) => ({
+  // v2.1.14 (item 11): optional ?city= filter (el-quseir | hurghada).
+  const cityFilter = typeof req.query.city === 'string' && cat.isValidCity(req.query.city) ? req.query.city : null;
+  res.json(Object.values(store.data.providers).filter((p) => !cityFilter || (p.city || 'el-quseir') === cityFilter).map((p) => ({
     ...store.publicProvider(p, { admin: true }),
     // v2.1.13 (M25): active bookings (accepted + provider_confirmed) —
     // the suspend warning the web UI shows before suspending.
@@ -5280,6 +5799,10 @@ router.post('/admin/providers/:id/verify', requireAdmin, (req, res) => {
   // file — a provider must never be activated on documents alone.
   if (p.interviewStatus !== 'passed') return res.status(409).json({ error: 'interview_required', message: 'Cannot verify: the provider has not passed the acceptance interview yet (interviewStatus must be passed).' });
   if (!p.licenseHash && !p.licenseLast4) return res.status(409).json({ error: 'license_required', message: 'Cannot verify: no licence on file for this provider.' });
+  // v2.1.14 — ATS hard gates: approval is refused while any gate
+  // fails (qualification / licence / national ID / >=1 certificate).
+  const gates = atsGateCheck(p);
+  if (!gates.passed) return res.status(409).json({ error: 'ats_gate_failed', message: 'Cannot verify: this application fails the automatic ATS screening.', failedGates: gates.failed });
   const verifiedCertificates = Number(req.body?.verifiedCertificates);
   if (Number.isFinite(verifiedCertificates)) {
     // v2.1.13 (L11): the legacy counter is unified with the new path —
@@ -5356,6 +5879,12 @@ router.post('/admin/providers/:id/credentials', requireAdmin, (req, res) => {
   const name = String(req.body?.name || '').trim().slice(0, 200);
   if (!name) return bad(res, 400, 'name required.');
   const verified = req.body?.verified === true;
+  // v2.1.14 — optional expiry date for the credential (ISO date): an
+  // expired credential stops counting toward points until renewed.
+  // A verified credential added here is stamped verifiedAt = now.
+  const expiresAt = req.body?.expiresAt && Number.isFinite(new Date(req.body.expiresAt).getTime())
+    ? new Date(req.body.expiresAt).toISOString() : null;
+  const verifiedAt = verified ? nowIso() : null;
   // v2.1.13 (M22): no duplicate names per kind (normalised: trim,
   // lowercase, collapse whitespace) — the same certificate must not be
   // added twice and scored twice.
@@ -5374,10 +5903,10 @@ router.post('/admin/providers/:id/credentials', requireAdmin, (req, res) => {
   }
   if (kind === 'certificate') {
     p.certificates = p.certificates || [];
-    p.certificates.push({ name, verified, documentId });
+    p.certificates.push({ name, verified, documentId, ...(verifiedAt ? { verifiedAt } : {}), ...(expiresAt ? { expiresAt } : {}) });
   } else if (kind === 'course') {
     p.courses = p.courses || [];
-    p.courses.push({ name, verified, documentId });
+    p.courses.push({ name, verified, documentId, ...(verifiedAt ? { verifiedAt } : {}), ...(expiresAt ? { expiresAt } : {}) });
   } else {
     const language = String(req.body?.language || '').trim().toLowerCase().slice(0, 10);
     if (!language) return bad(res, 400, 'language required for a language certificate.');
@@ -5408,6 +5937,13 @@ router.post('/admin/providers/:id/credentials/:index/verify', requireAdmin, (req
   const entry = arr[idx];
   if (!entry) return res.status(404).json({ error: 'not_found', message: 'Credential not found at that index.' });
   entry.verified = req.body?.verified !== false;
+  // v2.1.14 — verification timestamp (re-evaluation cycle): the admin
+  // may backdate it (verifiedAt) for a verification done earlier.
+  // Un-verifying clears the stamp; the entry stops counting at once.
+  if (entry.verified) {
+    const vat = req.body?.verifiedAt ? new Date(req.body.verifiedAt).getTime() : NaN;
+    entry.verifiedAt = Number.isFinite(vat) ? new Date(vat).toISOString() : nowIso();
+  } else delete entry.verifiedAt;
   recomputeProviderPoints(p);
   refreshCvEvaluation(p);
   store.audit('admin.credential_verified', 'admin', { providerId: p.id, kind: kind || 'any', index: idx, verified: entry.verified });
@@ -5514,6 +6050,123 @@ router.post('/admin/launch-offer', requireAdmin, (req, res) => {
   store.audit('admin.launch_offer_set', 'admin', { active: true, until });
   store.save();
   res.json({ ok: true, launchOffer: { active: true, until } });
+});
+
+// ---------------------------------------------------------------- v2.1.14 — admin: provider bag
+// issue: sell the 3,150 EGP bag to the provider (one active bag at a
+// time); return: the provider gave the bag back — installments stop,
+// no further deduction; forfeit: the provider left WITHOUT returning
+// it — the remainder becomes a one-time debt at the next settlement
+// with activity (see generateSettlements).
+router.post('/admin/providers/:id/bag', requireAdmin, (req, res) => {
+  const p = store.data.providers[req.params.id];
+  if (!p) return res.status(404).json({ error: 'not_found', message: 'Provider not found.' });
+  const action = req.body?.action;
+  if (!['issue', 'return', 'forfeit'].includes(action)) return bad(res, 400, 'action must be issue, return or forfeit.');
+  store.data.bags = store.data.bags || [];
+  if (action === 'issue') {
+    if (activeBagFor(p.id)) return res.status(409).json({ error: 'conflict', message: 'This provider already has an active bag.' });
+    const bag = { id: newId('bag'), providerId: p.id, priceEgp: cat.BAG_PRICE_EGP, paidEgp: 0, status: 'active', installments: [], issuedAt: nowIso(), issuedBy: 'admin' };
+    store.data.bags.push(bag);
+    store.audit('admin.bag_issued', 'admin', { providerId: p.id, bagId: bag.id, priceEgp: bag.priceEgp });
+    store.save();
+    return res.status(201).json(publicBag(bag));
+  }
+  const bag = activeBagFor(p.id);
+  if (!bag) return res.status(404).json({ error: 'not_found', message: 'This provider has no active bag.' });
+  if (action === 'return') {
+    bag.status = 'returned'; bag.closedAt = nowIso(); bag.closeReason = 'returned';
+    store.audit('admin.bag_returned', 'admin', { providerId: p.id, bagId: bag.id, paidEgp: bag.paidEgp, remainingEgp: bagRemaining(bag) });
+  } else {
+    bag.status = 'forfeit'; bag.closedAt = nowIso(); bag.closeReason = 'not_returned';
+    store.audit('admin.bag_forfeited', 'admin', { providerId: p.id, bagId: bag.id, paidEgp: bag.paidEgp, remainingEgp: bagRemaining(bag) });
+  }
+  store.save();
+  return res.json(publicBag(bag));
+});
+
+// v2.1.14 — admin: all bags with their provider (settlement ledger view).
+router.get('/admin/bags', requireAdmin, (req, res) => {
+  const list = (store.data.bags || []).slice().reverse().map((b) => {
+    const p = store.data.providers[b.providerId];
+    return { ...publicBag(b), providerName: p ? p.name : null, providerPhone: p ? p.phone : null, providerTier: p ? p.tier : null, providerStatus: p ? p.status : null };
+  });
+  res.json({ bags: list });
+});
+
+// ---------------------------------------------------------------- v2.1.14 — admin: first-visit + referral offer toggles
+// Same shape as the launch-month shift offer (default OFF until the
+// admin enables it at launch; optional `until` expiry).
+function offerToggleHandler(key, auditName) {
+  return (req, res) => {
+    const active = req.body?.active;
+    if (typeof active !== 'boolean') return bad(res, 400, 'active must be true or false.');
+    if (active === false) {
+      const was = store.data[key];
+      store.data[key] = null;
+      store.audit('admin.' + auditName + '_cleared', 'admin', { was: was ? { active: was.active, until: was.until || null } : null });
+      store.save();
+      return res.json({ ok: true, [key]: { active: false, until: null } });
+    }
+    let until = null;
+    if (req.body?.until != null) {
+      const t = new Date(req.body.until).getTime();
+      if (!Number.isFinite(t) || t <= Date.now()) return bad(res, 400, 'until must be a future ISO date.');
+      until = new Date(t).toISOString();
+    }
+    store.data[key] = { active: true, until, setAt: nowIso(), setBy: 'admin' };
+    store.audit('admin.' + auditName + '_set', 'admin', { active: true, until });
+    store.save();
+    res.json({ ok: true, [key]: { active: true, until } });
+  };
+}
+router.post('/admin/first-visit-offer', requireAdmin, offerToggleHandler('firstVisitOffer', 'first_visit_offer'));
+router.post('/admin/referral-offer', requireAdmin, offerToggleHandler('referralOffer', 'referral_offer'));
+
+// ---------------------------------------------------------------- v2.1.14 (item 11) — city interest list
+// A patient in a not-yet-open city (Hurghada: coming soon) registers
+// their interest so the admin can notify them at launch. Public — no
+// login needed (the person may not have an account yet). A repeat
+// registration of the same phone + city within 24h is an idempotent
+// 200 (same record back), not a duplicate. Only "coming soon" cities
+// accept interest; El Quseir is live, so interest there is a 400.
+router.post('/city-interest', (req, res) => {
+  const b = req.body || {};
+  const city = validCityInput(b.city);
+  if (!city) return bad(res, 400, "city must be 'el-quseir' or 'hurghada'.");
+  const cityRec = cat.cityById(city);
+  if (cityRec.available) return bad(res, 400, `${cityRec.nameEn} is already open — book a service instead of registering interest.`);
+  const phone = String(b.phone || '').replace(/\D/g, '');
+  const name = String(b.name || '').trim().slice(0, 120);
+  if (phone && !/^01\d{9}$/.test(phone)) return bad(res, 400, 'phone must be an Egyptian mobile number (01xxxxxxxxx).');
+  const list = store.data.cityInterest || (store.data.cityInterest = []);
+  const since = Date.now() - 24 * 60 * 60 * 1000;
+  const dup = phone ? list.find((x) => x.city === city && x.phone === phone && new Date(x.createdAt).getTime() >= since) : null;
+  if (dup) return res.json({ ok: true, alreadyRegistered: true, interest: dup });
+  const rec = { id: newId('ci'), city, phone: phone || null, name: name || null, createdAt: nowIso() };
+  list.push(rec);
+  store.audit('city_interest.registered', phone || 'anonymous', { city, name: rec.name });
+  store.save();
+  res.status(201).json({ ok: true, alreadyRegistered: false, interest: rec });
+});
+
+// Admin: the full interest list (newest first), optionally ?city=.
+router.get('/admin/city-interest', requireAdmin, (req, res) => {
+  const cityFilter = typeof req.query.city === 'string' && cat.isValidCity(req.query.city) ? req.query.city : null;
+  const list = [...(store.data.cityInterest || [])].reverse();
+  res.json({ interest: cityFilter ? list.filter((x) => x.city === cityFilter) : list });
+});
+
+// ---------------------------------------------------------------- v2.1.14 — admin: re-evaluate one provider
+// Recomputes points + tier (freshness-aware) and ATS gates on demand.
+// NEVER suspends or bans anyone; a tier drop notifies the admin + the
+// provider and applies to NEW bookings only.
+router.post('/admin/providers/:id/reevaluate', requireAdmin, (req, res) => {
+  const p = store.data.providers[req.params.id];
+  if (!p) return res.status(404).json({ error: 'not_found', message: 'Provider not found.' });
+  const result = reevaluateProvider(p, { source: 'admin' });
+  store.save();
+  res.json({ ...result, provider: store.publicProvider(p, { admin: true, points: p.points }) });
 });
 
 // ---------------------------------------------------------------- v2.0.8 — graduated discipline (warn / suspend / unsuspend)

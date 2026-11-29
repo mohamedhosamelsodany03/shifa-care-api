@@ -4,94 +4,127 @@
 // ---------------------------------------------------------------- services
 // EGP prices (Phase 1, El Quseir). Keys are the only valid serviceCode values.
 const SERVICES = {
-  standard: { code: 'standard', category: 'nursing', name_en: 'Standard home visit', name_ar: 'زيارة منزلية قياسية', price_egp: 250 },
-  dressing: { code: 'dressing', category: 'nursing', name_en: 'Wound dressing (single)', name_ar: 'غيار جرح واحد', price_egp: 275, requires_vitals: true, requires_wound_photo: true },
-  package7: { code: 'package7', category: 'nursing', name_en: '7-dressing package', name_ar: 'باقة 7 غيارات', price_egp: 1640 },
-  vip: { code: 'vip', category: 'nursing', name_en: 'Rapid / VIP visit (20–30 min)', name_ar: 'وصول سريع / VIP', price_egp: 350 },
-  cannula: { code: 'cannula', category: 'nursing', name_en: 'Cannula only', name_ar: 'كانيولا فقط', price_egp: 250 },
+  standard: { code: 'standard', category: 'nursing', name_en: 'Standard home visit', name_ar: 'زيارة منزلية قياسية', price_egp: 450 },
+  dressing: { code: 'dressing', category: 'nursing', name_en: 'Wound dressing (single)', name_ar: 'غيار جرح واحد', price_egp: 500, requires_vitals: true, requires_wound_photo: true },
+  // v2.1.14 — launch price list (owner decision 29 Nov 2026, rounded to
+  // multiples of 50): the launch table prices dressings PER WOUND COUNT,
+  // so the catalog has one service per count — the patient picks how
+  // many wounds need dressing. 1 wound 500 / 2 wounds 600 / 3 wounds 700.
+  dressing_2: { code: 'dressing_2', category: 'nursing', name_en: 'Wound dressing (two wounds)', name_ar: 'غيار جرحين', price_egp: 600, requires_vitals: true, requires_wound_photo: true },
+  dressing_3: { code: 'dressing_3', category: 'nursing', name_en: 'Wound dressing (three wounds)', name_ar: 'غيار 3 جروح', price_egp: 700, requires_vitals: true, requires_wound_photo: true },
+  package7: { code: 'package7', category: 'nursing', name_en: '7-dressing package', name_ar: 'باقة 7 غيارات', price_egp: 2750 },
+  vip: { code: 'vip', category: 'nursing', name_en: 'Rapid / VIP visit (20–30 min)', name_ar: 'وصول سريع / VIP', price_egp: 500 },
+  cannula: { code: 'cannula', category: 'nursing', name_en: 'Cannula only', name_ar: 'كانيولا فقط', price_egp: 450 },
   // v2.1.13 — owner decision 27 Nov 2026: cannula+IV fluids is STANDARD
-  // risk (IV antibiotics and IV iron STAY high — anaphylaxis risk), price
-  // 350 -> 250 (the 250 minimum). It is NOT a written-consent service
+  // risk (IV antibiotics and IV iron STAY high — anaphylaxis risk).
+  // v2.1.14 launch price list: 500. It is NOT a written-consent service
   // anymore, but it stays NURSE-ONLY: a nursing assistant may never accept
   // it (nurseOnly guard, enforced in routes.js radar + accept).
-  cannula_iv: { code: 'cannula_iv', category: 'nursing', name_en: 'Cannula + IV fluids', name_ar: 'كانيولا + محاليل', price_egp: 250, riskLevel: 'standard', nurseOnly: true },
-  // v2.1.4 (26 Nov 2026, owner decision — «سيبها: 500 / 850»): single-day
-  // shift prices go BACK to 12h 500 / 24h 850 (they were 700 / 1,200 only
-  // briefly in v2.1.3). The monthly-package ladder is priced off its OWN
-  // daily rates (assistant 350/600, technician 550/950, specialist
-  // 750/1,250) — NOT off these single-day prices.
-  shift12: { code: 'shift12', category: 'nursing', name_en: '12-hour shift', name_ar: 'شيفت 12 ساعة', price_egp: 500 },
-  shift24: { code: 'shift24', category: 'nursing', name_en: '24-hour shift', name_ar: 'شيفت 24 ساعة', price_egp: 850 },
-  // v2.1.4 — LAUNCH-MONTH SHIFT OFFER (owner-approved 26 Nov 2026):
-  // during the launch month, single shifts are offered at 500 / 850 but
-  // the provider is paid as if the price were 700 / 1,200 (the reference
-  // prices below). The app funds the difference as a launch cost.
-  // Reference prices are the PRE-OFFER single-day prices, NOT the
-  // package-ladder daily rates.
-  postop: { code: 'postop', category: 'nursing', name_en: 'Post-operative care', name_ar: 'رعاية ما بعد العمليات', price_egp: 1400 },
-  gp: { code: 'gp', category: 'nursing', name_en: 'GP home visit', name_ar: 'طبيب عام منزلي', price_egp: 500 },
-  specialist: { code: 'specialist', category: 'nursing', name_en: 'Specialist home visit', name_ar: 'أخصائي منزلي', price_egp: 900 },
-  video: { code: 'video', category: 'nursing', name_en: 'Video consultation', name_ar: 'استشارة فيديو', price_egp: 250 },
+  cannula_iv: { code: 'cannula_iv', category: 'nursing', name_en: 'Cannula + IV fluids', name_ar: 'كانيولا + محاليل', price_egp: 500, riskLevel: 'standard', nurseOnly: true },
+  // v2.1.14 — launch price list (owner decision 29 Nov 2026, rounded):
+  // single-day shifts are 12h 850 / 24h 1,150 (were 500 / 850). The
+  // monthly-package ladder is priced off its OWN daily rates (assistant
+  // 350/600, technician 550/950, specialist 750/1,250) — NOT off these
+  // single-day prices.
+  shift12: { code: 'shift12', category: 'nursing', name_en: '12-hour shift', name_ar: 'شيفت 12 ساعة', price_egp: 850 },
+  shift24: { code: 'shift24', category: 'nursing', name_en: '24-hour shift', name_ar: 'شيفت 24 ساعة', price_egp: 1150 },
+  // v2.1.4 — LAUNCH-MONTH SHIFT OFFER (owner-approved 26 Nov 2026).
+  // SUPERSEDED v2.1.14 by the launch price list: single shifts are now
+  // 850 / 1,150, so the old 500 / 850 patient price and the 700 / 1,200
+  // provider reference no longer exist. The reference below now EQUALS
+  // the launch prices, so enabling the toggle can never cut a provider's
+  // share (topup = 0); the offer is a harmless no-op until the owner
+  // redefines it. See routes.js activeLaunchOffer.
+  // v2.1.14 — launch price list (owner decision 29 Nov 2026): post-op
+  // care is 800 EGP (was 1,400) and covers FULL accompaniment of the
+  // patient from the moment they leave the operating room until they
+  // arrive home — the includes note below says so in both languages,
+  // rendered under the service name exactly like physio_session.
+  postop: { code: 'postop', category: 'nursing', name_en: 'Post-operative care', name_ar: 'رعاية ما بعد العمليات', price_egp: 800,
+    includes_ar: 'تشمل الخدمة مرافقة وإقامة كاملة مع المريض من أول خروجه من غرفة العمليات حتى وصوله إلى المنزل.',
+    includes_en: 'Includes full accompaniment and stay with the patient from the moment they leave the operating room until they arrive home.' },
+  gp: { code: 'gp', category: 'nursing', name_en: 'GP home visit', name_ar: 'طبيب عام منزلي', price_egp: 750 },
+  specialist: { code: 'specialist', category: 'nursing', name_en: 'Specialist home visit', name_ar: 'أخصائي منزلي', price_egp: 1200 },
+  video: { code: 'video', category: 'nursing', name_en: 'Video consultation', name_ar: 'استشارة فيديو', price_egp: 450 },
   // Nursing-assistant price depends on experience (years). Priced by band.
   assistant: { code: 'assistant', category: 'nursing', name_en: 'Nursing assistant visit', name_ar: 'زيارة مساعد تمريض', price_egp: null, experience_bands: [
-    { min_years: 0, max_years: 1.99, price_egp: 165, label: '<2 years' },
-    { min_years: 2, max_years: 4.99, price_egp: 205, label: '2–4 years' },
-    { min_years: 5, max_years: 9.99, price_egp: 235, label: '5–9 years' },
-    { min_years: 10, max_years: 99, price_egp: 260, label: '10+ years' },
+    { min_years: 0, max_years: 1.99, price_egp: 450, label: '<2 years' },
+    { min_years: 2, max_years: 4.99, price_egp: 450, label: '2–4 years' },
+    { min_years: 5, max_years: 9.99, price_egp: 450, label: '5–9 years' },
+    { min_years: 10, max_years: 99, price_egp: 450, label: '10+ years' },
   ]},
   // --- v2.1.0 — new nursing services (owner refinement 26 Nov 2026) -----
   // PRICES APPROVED BY THE OWNER 26 Nov 2026 («اعتمد يلا») — FINAL, not
-  // proposed. Change only on a new owner decision.
+  // proposed. Change only on a new owner decision. v2.1.14: prices superseded by the launch price list (29 Nov 2026) — see SERVICES.
   // High-risk services (riskLevel 'high'): doctor's order REQUIRED to
   // book, only verified NURSES (or doctors) may accept, and the provider
   // must complete the in-app safety checklist before finishing the visit.
   // Owner correction 26 Nov 2026: ALL catheter handling and ALL drain
   // handling are HIGH risk — not just insertion. The high-risk tier is:
-  // catheter insertion 400, catheter removal 300, catheter flush 300,
-  // Ryle insertion 400, drain removal 300 (owner-set price),
-  // tracheostomy care 400, IV infusion therapy 400, NPWT dressing 600,
-  // cannula+IV fluids 350.
-  catheter_insert: { code: 'catheter_insert', category: 'nursing', name_en: 'Urinary catheter insertion', name_ar: 'تركيب قسطرة بولية', price_egp: 400, riskLevel: 'high' },
-  catheter_remove: { code: 'catheter_remove', category: 'nursing', name_en: 'Urinary catheter removal', name_ar: 'إزالة قسطرة بولية', price_egp: 300, riskLevel: 'high' },
-  catheter_flush: { code: 'catheter_flush', category: 'nursing', name_en: 'Catheter unblocking / flush', name_ar: 'تسليك / غسيل قسطرة', price_egp: 300, riskLevel: 'high' },
+  // catheter insertion 750, catheter removal 500, catheter flush 500,
+  // Ryle insertion 500, drain removal 500,
+  // tracheostomy care 500, IV infusion therapy 500, NPWT dressing 650,
+  // cannula+IV fluids 500. (v2.1.14 launch price list.)
+  // v2.1.14 — launch price list (owner decision 29 Nov 2026, rounded to
+  // multiples of 50; SUPERSEDES the item-6 price 600, which was computed
+  // at 15% commission): ONE service covers both materials (no
+  // silicone/latex split in the catalog). The price is set to the
+  // SILICONE provider-supplies launch price (750): at 30% launch
+  // commission the provider nets 750*0.70 − 229 (silicone catheter) − 3
+  // (bag amortization) = 293 EGP — a fair wage even with the most
+  // expensive material. A latex catheter (129) nets 393 at the same
+  // price; patient-supplies silicone nets 522. Old price 400 netted
+  // the provider only 48 EGP when they supplied a silicone catheter.
+  catheter_insert: { code: 'catheter_insert', category: 'nursing', name_en: 'Urinary catheter insertion', name_ar: 'تركيب قسطرة بولية', price_egp: 750, riskLevel: 'high' },
+  catheter_remove: { code: 'catheter_remove', category: 'nursing', name_en: 'Urinary catheter removal', name_ar: 'إزالة قسطرة بولية', price_egp: 500, riskLevel: 'high' },
+  catheter_flush: { code: 'catheter_flush', category: 'nursing', name_en: 'Catheter unblocking / flush', name_ar: 'تسليك / غسيل قسطرة', price_egp: 500, riskLevel: 'high' },
   // Suture removal is STANDARD risk, but keeps its own doctor-order gate
   // (owner scope 26 Nov 2026): no written order = no booking, and the
   // provider must confirm seeing the order before completing the visit.
-  suture_removal: { code: 'suture_removal', category: 'nursing', name_en: 'Surgical suture removal', name_ar: 'فك غرز جراحية', price_egp: 250, riskLevel: 'standard', requiresDoctorOrder: true },
-  ryle_insert: { code: 'ryle_insert', category: 'nursing', name_en: 'Ryle (NG) tube insertion', name_ar: 'تركيب أنبوبة رايل (أنفية معدية)', price_egp: 400, riskLevel: 'high' },
-  trach_care: { code: 'trach_care', category: 'nursing', name_en: 'Tracheostomy care', name_ar: 'العناية بالقصطرة الرغامية (تراكيوستومي)', price_egp: 400, riskLevel: 'high' },
-  iv_infusion: { code: 'iv_infusion', category: 'nursing', name_en: 'IV antibiotic / infusion therapy', name_ar: 'علاج وريدي (مضاد حيوي / محاليل)', price_egp: 400, riskLevel: 'high' },
-  drain_removal: { code: 'drain_removal', category: 'nursing', name_en: 'Surgical drain removal', name_ar: 'إزالة درنقة جراحية', price_egp: 300, riskLevel: 'high' },
-  blood_draw: { code: 'blood_draw', category: 'nursing', name_en: 'Blood draw (phlebotomy)', name_ar: 'سحب عينة دم', price_egp: 250, riskLevel: 'standard' },
-  injection: { code: 'injection', category: 'nursing', name_en: 'IM / IV injection', name_ar: 'حقن عضلي / وريدي', price_egp: 250, riskLevel: 'standard' },
-  vitals_check: { code: 'vitals_check', category: 'nursing', name_en: 'Vital signs check', name_ar: 'قياس العلامات الحيوية', price_egp: 250, riskLevel: 'standard' },
-  stoma_care: { code: 'stoma_care', category: 'nursing', name_en: 'Stoma care', name_ar: 'العناية بفتحة الإخراج (ستوما)', price_egp: 300, riskLevel: 'standard' },
+  suture_removal: { code: 'suture_removal', category: 'nursing', name_en: 'Surgical suture removal', name_ar: 'فك غرز جراحية', price_egp: 450, riskLevel: 'standard', requiresDoctorOrder: true },
+  ryle_insert: { code: 'ryle_insert', category: 'nursing', name_en: 'Ryle (NG) tube insertion', name_ar: 'تركيب أنبوبة رايل (أنفية معدية)', price_egp: 500, riskLevel: 'high' },
+  trach_care: { code: 'trach_care', category: 'nursing', name_en: 'Tracheostomy care', name_ar: 'العناية بالقصطرة الرغامية (تراكيوستومي)', price_egp: 500, riskLevel: 'high' },
+  iv_infusion: { code: 'iv_infusion', category: 'nursing', name_en: 'IV antibiotic / infusion therapy', name_ar: 'علاج وريدي (مضاد حيوي / محاليل)', price_egp: 500, riskLevel: 'high' },
+  drain_removal: { code: 'drain_removal', category: 'nursing', name_en: 'Surgical drain removal', name_ar: 'إزالة درنقة جراحية', price_egp: 500, riskLevel: 'high' },
+  blood_draw: { code: 'blood_draw', category: 'nursing', name_en: 'Blood draw (phlebotomy)', name_ar: 'سحب عينة دم', price_egp: 450, riskLevel: 'standard' },
+  injection: { code: 'injection', category: 'nursing', name_en: 'IM / IV injection', name_ar: 'حقن عضلي / وريدي', price_egp: 450, riskLevel: 'standard' },
+  vitals_check: { code: 'vitals_check', category: 'nursing', name_en: 'Vital signs check', name_ar: 'قياس العلامات الحيوية', price_egp: 450, riskLevel: 'standard' },
+  // v2.1.14 — launch price list (owner decision 29 Nov 2026, rounded;
+  // SUPERSEDES the item-6 price 535, computed at 15%): 300 -> 600.
+  // At 30% launch commission the provider nets 600*0.70 − 108
+  // (bag+flange) − 3 = 309 EGP when they supply the stoma bag+flange
+  // (old price 300 netted only 99); patient-supplies nets 417.
+  stoma_care: { code: 'stoma_care', category: 'nursing', name_en: 'Stoma care', name_ar: 'العناية بفتحة الإخراج (ستوما)', price_egp: 600, riskLevel: 'standard' },
   // --- v2.1.0 — owner additions 26 Nov 2026 (APPROVED, FINAL) -----------
   // CVP central-line dressing: HIGH risk, same gates as the rest of the
   // tier (doctor's order, verified nurse only, safety checklist).
-  cvp_dressing: { code: 'cvp_dressing', category: 'nursing', name_en: 'CVP central-line dressing', name_ar: 'غيار قسطرة CVP (قسطرة وريدية مركزية)', price_egp: 300, riskLevel: 'high', requiresDoctorOrder: true },
+  cvp_dressing: { code: 'cvp_dressing', category: 'nursing', name_en: 'CVP central-line dressing', name_ar: 'غيار قسطرة CVP (قسطرة وريدية مركزية)', price_egp: 500, riskLevel: 'high', requiresDoctorOrder: true },
   // Elderly care, 12-hour shift — its OWN service. TWO condition-based
   // prices, both owner-set MINIMUMS ("لا يقل عن"): mobile patient 600,
   // bedridden patient 700 (raised in v2.1.3 from 400 / 500, owner-approved
   // 26 Nov 2026). The patient picks the condition at booking.
-  elderly_shift_mobile: { code: 'elderly_shift_mobile', category: 'nursing', name_en: 'Elderly care — 12h shift (mobile patient)', name_ar: 'رعاية مسنين — شيفت 12 ساعة (حالة متحركة)', price_egp: 600, riskLevel: 'standard' },
-  elderly_shift_bedridden: { code: 'elderly_shift_bedridden', category: 'nursing', name_en: 'Elderly care — 12h shift (bedridden patient)', name_ar: 'رعاية مسنين — شيفت 12 ساعة (حالة قعيدة / طريحة فراش)', price_egp: 700, riskLevel: 'standard' },
+  elderly_shift_mobile: { code: 'elderly_shift_mobile', category: 'nursing', name_en: 'Elderly care — 12h shift (mobile patient)', name_ar: 'رعاية مسنين — شيفت 12 ساعة (حالة متحركة)', price_egp: 850, riskLevel: 'standard' },
+  elderly_shift_bedridden: { code: 'elderly_shift_bedridden', category: 'nursing', name_en: 'Elderly care — 12h shift (bedridden patient)', name_ar: 'رعاية مسنين — شيفت 12 ساعة (حالة قعيدة / طريحة فراش)', price_egp: 850, riskLevel: 'standard' },
   // --- v2.1.1 — new nursing services (owner-approved 26 Nov 2026) -----
   enema: { code: 'enema', category: 'nursing', name_en: 'Enema', name_ar: 'حقنة شرجية', price_egp: 500, riskLevel: 'standard' },
-  allergy_test: { code: 'allergy_test', category: 'nursing', name_en: 'Allergy test', name_ar: 'اختبار حساسية', price_egp: 250, riskLevel: 'standard' },
+  allergy_test: { code: 'allergy_test', category: 'nursing', name_en: 'Allergy test', name_ar: 'اختبار حساسية', price_egp: 450, riskLevel: 'standard' },
   // Iron IV infusion: HIGH risk (owner decision 26 Nov 2026) — doctor's
   // order required, verified nurse only, safety checklist.
-  iron_infusion: { code: 'iron_infusion', category: 'nursing', name_en: 'Iron IV infusion', name_ar: 'حديد وريدي', price_egp: 400, riskLevel: 'high', requiresDoctorOrder: true },
-  condom_catheter: { code: 'condom_catheter', category: 'nursing', name_en: 'Condom (external) catheter', name_ar: 'قسطرة خارجية (كوندوم)', price_egp: 300, riskLevel: 'standard' },
-  culture_sample: { code: 'culture_sample', category: 'nursing', name_en: 'Culture sample', name_ar: 'عينة مزرعة', price_egp: 400, riskLevel: 'standard' },
-  urine_catheter_sample: { code: 'urine_catheter_sample', category: 'nursing', name_en: 'Urine sample from catheter', name_ar: 'عينة بول من قسطرة', price_egp: 350, riskLevel: 'standard' },
+  iron_infusion: { code: 'iron_infusion', category: 'nursing', name_en: 'Iron IV infusion', name_ar: 'حديد وريدي', price_egp: 500, riskLevel: 'high', requiresDoctorOrder: true },
+  // v2.1.14 — launch price list (owner decision 29 Nov 2026, rounded;
+  // SUPERSEDES the item-6 price 535, computed at 15%): 300 -> 500.
+  // At 30% launch commission the provider nets 500*0.70 − 60 (condom
+  // catheter + supplies) − 3 = 287 EGP (old price 300 netted only 147).
+  condom_catheter: { code: 'condom_catheter', category: 'nursing', name_en: 'Condom (external) catheter', name_ar: 'قسطرة خارجية (كوندوم)', price_egp: 500, riskLevel: 'standard' },
+  culture_sample: { code: 'culture_sample', category: 'nursing', name_en: 'Culture sample', name_ar: 'عينة مزرعة', price_egp: 500, riskLevel: 'standard' },
+  urine_catheter_sample: { code: 'urine_catheter_sample', category: 'nursing', name_en: 'Urine sample from catheter', name_ar: 'عينة بول من قسطرة', price_egp: 500, riskLevel: 'standard' },
   // --- v2.1.11 — ONE physiotherapy session (owner decision 27 Nov 2026) --
   // All physio sessions are now a single service only: «جلسة علاج طبيعي»,
   // flat 450 EGP — not less. The 8 separate services (350/400 EGP) are
   // gone; the session covers all of them — the includes note below the
   // name says what it covers, per the specialist's assessment of the
   // patient's condition. Visible ONLY to providerType 'physio' on the radar.
-  physio_session: { code: 'physio_session', category: 'physio', name_en: 'Physiotherapy session', name_ar: 'جلسة علاج طبيعي', price_egp: 450, riskLevel: 'standard',
+  physio_session: { code: 'physio_session', category: 'physio', name_en: 'Physiotherapy session', name_ar: 'جلسة علاج طبيعي', price_egp: 600, riskLevel: 'standard',
     includes_ar: 'تشمل الجلسة: تأهيل حركي عام، تأهيل ما بعد الجلطة، تمارين ما بعد الكسور والعمليات، علاج طبيعي للصدر، تمارين توازن ومشي، تدليك علاجي، تمارين شد وإطالة، تأهيل كبار السن — حسب حالة المريض وتقييم الأخصائي.',
     includes_en: 'Includes: general mobility rehabilitation, post-stroke rehabilitation, post-fracture/post-surgery exercises, chest physiotherapy, balance & walking exercises, therapeutic massage, stretching exercises, elderly rehabilitation — as needed for the patient’s condition, per the specialist’s assessment.' },
   // NOTE (superseded v2.1.11): the 8 separate physio services (physio_*,
@@ -100,18 +133,17 @@ const SERVICES = {
   // serviceCodes (booking with one returns 400).
 };
 
-// v2.1.4 — LAUNCH-MONTH SHIFT OFFER (owner-approved 26 Nov 2026,
-// «أيوه، اعتمدها كده»): during the launch month, single-day shifts are
-// offered at 500 / 850 (the live SERVICES prices above), but the provider
-// is paid as if the price were the reference below (700 / 1,200). The app
-// funds the difference as a launch cost (see releaseBooking in routes.js:
-// provider share is computed on the reference total, app share = amount
-// actually paid − provider share, which goes NEGATIVE during the offer).
-// Applies ONLY to single shift12/shift24 bookings accepted while the
-// offer is active (locked at accept time) — packages, elderly shifts and
-// all other services are unaffected. Default OFF; enabled by the admin
-// at launch (POST /api/admin/launch-offer).
-const LAUNCH_OFFER_REFERENCE = { shift12: 700, shift24: 1200 };
+// v2.1.4 — LAUNCH-MONTH SHIFT OFFER (owner-approved 26 Nov 2026).
+// SUPERSEDED v2.1.14 by the launch price list (owner decision 29 Nov
+// 2026): single-day shifts are now 850 / 1,150, so the old 500 / 850
+// patient price and the 700 / 1,200 provider reference no longer exist.
+// The reference below now EQUALS the launch prices, so the offer is a
+// harmless no-op (topup = 0) even if an admin enables the toggle by
+// mistake — it can never cut a provider's share. If the owner wants a
+// launch-month shift discount again, it must be redefined (patient
+// price override in priceBooking + a new reference), not re-enabled
+// as-is. Default OFF (POST /api/admin/launch-offer).
+const LAUNCH_OFFER_REFERENCE = { shift12: 850, shift24: 1150 };
 
 // --- v2.1.3 — monthly packages (owner-approved 26 Nov 2026) -------------
 // A package = 26 days of care + 4 nurse days off (the Egyptian working
@@ -123,10 +155,10 @@ const LAUNCH_OFFER_REFERENCE = { shift12: 700, shift24: 1200 };
 // owner-set prices 26 Nov 2026 — affordable for Quseir, ~12% package
 // discount): assistant 12h 350 → 8,000 (بدل 9,100) / 24h 600 → 13,700
 // (بدل 15,600); technician 12h 550 → 12,600 (بدل 14,300) / 24h 950 →
-// 21,700 (بدل 24,700); specialist 12h 750 → 17,200 (بدل 19,500) / 24h
+// 21,700 (بدل 24,700); specialist 12h 750 → 18,400 (بدل 19,500) / 24h
 // 1,250 → 28,600 (بدل 32,500); elderly mobile 350 → 8,000 (بدل 9,100),
 // bedridden 550 → 12,600 (بدل 14,300). Single-day (non-package) shifts
-// are 12h 500 / 24h 850 (v2.1.4 — back from 700 / 1,200 in v2.1.3).
+// are 12h 850 / 24h 1,150 (v2.1.14 launch price list).
 // package "starting from"): assistant $25/$45 → $575/$1,030 (€530/€950);
 // technician $35/$60 → $800/$1,375 (€735/€1,265); specialist $45/$75 →
 // $1,030/$1,720 (€950/€1,580).
@@ -153,8 +185,7 @@ const PACKAGE_OVERTIME_PREMIUM_PCT = 25;
 // procedures). Owner-set ladder prices (26 Nov 2026 — supersedes the
 // earlier ladder): affordable for Quseir — the lowest 12h residence
 // shift (assistant) is 350, rising gradually by level; package ≈ 12%
-// below 26 × daily. Single-day (non-package) shifts are 12h 500 /
-// 24h 850 (v2.1.4 — back from 700 / 1,200 in v2.1.3). The "200 EGP below Cairo" rule was superseded in practice
+// below 26 × daily. Single-day (non-package) shifts are 12h 850 / 24h 1,150 (v2.1.14 launch price list). The "200 EGP below Cairo" rule was superseded in practice
 // by this cheaper ladder (the whole ladder sits below the Cairo average:
 // 12h 700–1,100, 24h 1,200–1,800).
 // Elderly packages are REALIGNED to the ladder (never more than the
@@ -168,7 +199,7 @@ const MONTHLY_PACKAGES = {
   package_assistant_24: { code: 'package_assistant_24', level: 'assistant', shiftType: '24h', shiftHours: 24, dailyRateEgp: 600, days: PACKAGE_DAYS, category: 'nursing', name_en: 'Monthly package — nursing assistant, 24-hour resident care (26 days)', name_ar: 'باقة شهرية — مساعد تمريض، شيفت 24 ساعة / مقيم (26 يومًا)', priceEgp: 13700, originalEgp: 15600 },
   package_technician_12: { code: 'package_technician_12', level: 'technician', shiftType: '12h', shiftHours: 12, dailyRateEgp: 550, days: PACKAGE_DAYS, category: 'nursing', name_en: 'Monthly package — nursing technician, 12-hour shifts (26 days)', name_ar: 'باقة شهرية — فني تمريض، شيفت 12 ساعة (26 يومًا)', priceEgp: 12600, originalEgp: 14300 },
   package_technician_24: { code: 'package_technician_24', level: 'technician', shiftType: '24h', shiftHours: 24, dailyRateEgp: 950, days: PACKAGE_DAYS, category: 'nursing', name_en: 'Monthly package — nursing technician, 24-hour resident care (26 days)', name_ar: 'باقة شهرية — فني تمريض، شيفت 24 ساعة / مقيم (26 يومًا)', priceEgp: 21700, originalEgp: 24700 },
-  package_specialist_12: { code: 'package_specialist_12', level: 'specialist', shiftType: '12h', shiftHours: 12, dailyRateEgp: 750, days: PACKAGE_DAYS, category: 'nursing', name_en: 'Monthly package — nursing specialist, 12-hour shifts (26 days)', name_ar: 'باقة شهرية — أخصائي تمريض، شيفت 12 ساعة (26 يومًا)', priceEgp: 17200, originalEgp: 19500 },
+  package_specialist_12: { code: 'package_specialist_12', level: 'specialist', shiftType: '12h', shiftHours: 12, dailyRateEgp: 750, days: PACKAGE_DAYS, category: 'nursing', name_en: 'Monthly package — nursing specialist, 12-hour shifts (26 days)', name_ar: 'باقة شهرية — أخصائي تمريض، شيفت 12 ساعة (26 يومًا)', priceEgp: 18400, originalEgp: 19500 },
   package_specialist_24: { code: 'package_specialist_24', level: 'specialist', shiftType: '24h', shiftHours: 24, dailyRateEgp: 1250, days: PACKAGE_DAYS, category: 'nursing', name_en: 'Monthly package — nursing specialist, 24-hour resident care (26 days)', name_ar: 'باقة شهرية — أخصائي تمريض، شيفت 24 ساعة / مقيم (26 يومًا)', priceEgp: 28600, originalEgp: 32500 },
   package_elderly_mobile: { code: 'package_elderly_mobile', level: 'assistant', shiftType: 'elderly_shift_mobile', shiftHours: 12, dailyRateEgp: 350, days: PACKAGE_DAYS, category: 'nursing', name_en: 'Monthly package — elderly care 12h, mobile patient (26 days)', name_ar: 'باقة شهرية — رعاية مسنين 12 ساعة، حالة متحركة (26 يومًا)', priceEgp: 8000, originalEgp: 9100 },
   package_elderly_bedridden: { code: 'package_elderly_bedridden', level: 'technician', shiftType: 'elderly_shift_bedridden', shiftHours: 12, dailyRateEgp: 550, days: PACKAGE_DAYS, category: 'nursing', name_en: 'Monthly package — elderly care 12h, bedridden patient (26 days)', name_ar: 'باقة شهرية — رعاية مسنين 12 ساعة، حالة قعيدة (26 يومًا)', priceEgp: 12600, originalEgp: 14300 },
@@ -257,13 +288,14 @@ const PACKAGE_NEEDS = [
 ];
 
 // High-risk services (owner refinement + correction 26 Nov 2026, amended
-// 27 Nov 2026: cannula+IV fluids LEFT the tier — STANDARD risk now, price
-// 250; IV antibiotics and IV iron STAY high — anaphylaxis risk).
-// PRICES APPROVED 26 Nov 2026 — FINAL): ALL catheter handling
-// (insertion 400, removal 300, flush 300), Ryle (NG) tube insertion
-// 400, drain removal 300, tracheostomy care 400, IV
-// antibiotic/infusion therapy 400, NPWT dressing 600,
-// CVP central-line dressing 300 (owner-set 26 Nov 2026). 'npwt' is
+// 27 Nov 2026: cannula+IV fluids LEFT the tier — STANDARD risk now,
+// price 500 (v2.1.14 launch list); IV antibiotics and IV iron STAY
+// high — anaphylaxis risk).
+// PRICES (v2.1.14 launch price list, supersedes 26 Nov 2026): ALL
+// catheter handling (insertion 750, removal 500, flush 500), Ryle (NG)
+// tube insertion 500, drain removal 500, tracheostomy care 500, IV
+// antibiotic/infusion therapy 500, NPWT dressing 650,
+// CVP central-line dressing 500. 'npwt' is
 // not a SERVICES entry (it has its own booking endpoint) but is high-risk too.
 // Rules (enforced server-side in routes.js): doctor's order REQUIRED to
 // book; only verified nurses (or doctors) may accept — nursing
@@ -279,9 +311,8 @@ function isHighRiskService(serviceCode) {
 }
 // v2.1.13 — owner decision 27 Nov 2026: the minimum price of ANY flat
 // service is 250 EGP. Enforced in servicePriceEgp below (flat prices
-// only — the nursing-assistant experience bands 165/205/235/260 are a
-// separate owner-approved band model and are NOT raised by this floor;
-// flag to the owner if the bands should also rise to 250).
+// only). v2.1.14: the nursing-assistant experience bands are all 450
+// now (launch list), so the old 165/205/235/260 bands are gone.
 const MIN_SERVICE_PRICE_EGP = 250;
 // Services a nursing assistant may NEVER accept, even at standard risk
 // (owner safety rule 27 Nov 2026 — cannula insertion needs a qualified
@@ -316,14 +347,88 @@ const EXTRA_LANGUAGE_BONUS = { usd: 15, eur: 15 };
 // Commission: provider keeps the total, app takes % only.
 // REVERSED (owner decision 26 Nov 2026 — "da awwal iqtirah ba'akkidlak
 // 'aleih"): the more a provider develops, the LOWER their commission.
-// Starter 15% / Pro 12% / Elite 8%. The old model (8/12/15) is abolished,
-// and so is the fixed Elite monthly bonus of 1,200 EGP — replaced by the
-// monthly volume bonus below (cash, paid with the Thursday settlement).
+// v2.1.14 — VOLUME-STEPPED commission (owner decision 29 Nov 2026):
+// TIERS below is now the STEADY rate AND the permanent rate for monthly
+// packages (15/12/8 from day one). Ordinary bookings use
+// COMMISSION_SCHEDULE: the rate steps DOWN as the app's monthly volume
+// grows — launch <150 visits/month 30/25/20, then 28/23/18 (150–199),
+// 25/20/15 (200–299), 20/17/13 (300–399), steady 15/12/8 (400+).
+// A step down happens only after TWO consecutive months above the band
+// threshold, and NEVER steps back up. The full schedule is published to
+// providers from day one (bootstrap + wallet). The old model (8/12/15)
+// is abolished, and so is the fixed Elite monthly bonus of 1,200 EGP —
+// replaced by the monthly volume bonus below (cash, paid with the
+// Thursday settlement).
 const TIERS = {
   Starter: { commission_pct: 15, monthly_bonus_egp: 0 },
   Pro: { commission_pct: 12, monthly_bonus_egp: 0 },
   Elite: { commission_pct: 8, monthly_bonus_egp: 0 },
 };
+
+// v2.1.14 — volume-stepped commission schedule (owner decision 29 Nov
+// 2026). Index = band; minVolume = visits/month that must be reached in
+// TWO consecutive months to step into this band. rates are per tier
+// (Starter / Pro / Elite). Band 4 = the original 15/12/8.
+const COMMISSION_SCHEDULE = [
+  { name: 'launch', nameAr: 'الإطلاق', nameEn: 'Launch', minVolume: 0, rates: { Starter: 30, Pro: 25, Elite: 20 } },
+  { name: 'growth1', nameAr: 'النمو 1', nameEn: 'Growth 1', minVolume: 150, rates: { Starter: 28, Pro: 23, Elite: 18 } },
+  { name: 'growth2', nameAr: 'النمو 2', nameEn: 'Growth 2', minVolume: 200, rates: { Starter: 25, Pro: 20, Elite: 15 } },
+  { name: 'growth3', nameAr: 'النمو 3', nameEn: 'Growth 3', minVolume: 300, rates: { Starter: 20, Pro: 17, Elite: 13 } },
+  { name: 'steady', nameAr: 'المستقر', nameEn: 'Steady', minVolume: 400, rates: { Starter: 15, Pro: 12, Elite: 8 } },
+];
+
+// v2.1.14 (item 11) — city switcher (owner decision 29 Nov 2026).
+// One toggle flips the app between El Quseir (live) and Hurghada
+// (coming soon — no providers yet). SAME launch price list in both
+// cities, no difference. The city is saved on the device (like the
+// language) and defaults to El Quseir on first open. Ambulance numbers
+// per city — 123 is primary in both; Quseir station 0653334982 was
+// supplied by the owner (28 Nov 2026); Hurghada direct 0653544364
+// (Red Sea Ambulance Facility, alternate 0653544361) comes from the
+// Youm7 Hurghada emergency directory (Jan 2023). Never invent a
+// station number for a city.
+const CITIES = [
+  { id: 'el-quseir', nameAr: 'القصير', nameEn: 'El Quseir', available: true, comingSoon: false,
+    ambulance: [
+      { number: '123', labelAr: 'الإسعاف', labelEn: 'Ambulance', primary: true },
+      { number: '0653334982', labelAr: 'محطة إسعاف القصير', labelEn: 'Quseir ambulance station' },
+    ] },
+  { id: 'hurghada', nameAr: 'الغردقة', nameEn: 'Hurghada', available: false, comingSoon: true,
+    ambulance: [
+      { number: '123', labelAr: 'الإسعاف', labelEn: 'Ambulance', primary: true },
+      { number: '0653544364', labelAr: 'مرفق إسعاف البحر الأحمر', labelEn: 'Red Sea Ambulance Facility' },
+      { number: '0653544361', labelAr: 'مرفق إسعاف البحر الأحمر (بديل)', labelEn: 'Red Sea Ambulance Facility (alternate)' },
+    ] },
+];
+const CITY_IDS = CITIES.map((c) => c.id);
+const DEFAULT_CITY = 'el-quseir';
+function isValidCity(c) { return typeof c === 'string' && CITY_IDS.includes(c); }
+function cityById(id) { return CITIES.find((c) => c.id === id) || null; }
+
+// v2.1.14 — phase price lists (owner decision 29 Nov 2026, ALL prices
+// multiples of 50, rounded UP from the phase minimum). Phase 0 = the
+// launch prices in SERVICES above. Phases 1–4 override ONLY the services
+// §8 of the commission file lists; every other service keeps its launch
+// price in every phase. The active phase = the commission band index, so
+// when the band steps down the phase price list applies automatically
+// to NEW bookings (already-held bookings keep their locked price).
+// Post-op is the exception the owner set explicitly: 800 / 800 / 750 /
+// 700 / 700. 'assistant' overrides ALL experience bands at once.
+// 'npwt' is the NPWT dressing service price (not a SERVICES entry —
+// the NPWT calculator reads it through priceForPhase).
+const PRICE_PHASE_OVERRIDES = [
+  {}, // 0 — launch
+  { standard: 450, dressing: 500, dressing_2: 600, dressing_3: 700, cannula_iv: 500, blood_draw: 450, injection: 450, gp: 700, physio_session: 600, shift12: 800, shift24: 1100, postop: 800, npwt: 600, assistant: 450, elderly_shift_mobile: 800 }, // 1 — growth 1 (150–199)
+  { standard: 400, dressing: 450, dressing_2: 550, dressing_3: 650, cannula_iv: 450, blood_draw: 400, injection: 400, gp: 700, physio_session: 550, shift12: 800, shift24: 1050, postop: 750, npwt: 600, assistant: 400, elderly_shift_mobile: 800 }, // 2 — growth 2 (200–299)
+  { standard: 400, dressing: 450, dressing_2: 550, dressing_3: 600, cannula_iv: 450, blood_draw: 400, injection: 400, gp: 650, physio_session: 550, shift12: 750, shift24: 1000, postop: 700, npwt: 550, assistant: 350, elderly_shift_mobile: 750 }, // 3 — growth 3 (300–399)
+  { standard: 400, dressing: 400, dressing_2: 500, dressing_3: 600, cannula_iv: 400, blood_draw: 400, injection: 400, gp: 600, physio_session: 500, shift12: 700, shift24: 950, postop: 700, npwt: 550, assistant: 400, elderly_shift_mobile: 700 }, // 4 — steady (400+)
+];
+
+// v2.1.14 — NPWT dressing, service portion only (launch price 650;
+// the kit/canister/rental are equipment pass-through at cost, see
+// calculateNpwt in routes.js). Phase prices come from
+// PRICE_PHASE_OVERRIDES ('npwt').
+const NPWT_DRESSING_EGP = 650;
 
 // Monthly volume bonus (cash, from the app, paid with the Thursday
 // settlement). Highest tier reached ONLY — never cumulative.
@@ -345,11 +450,22 @@ const STAY_BONUS_MIN_CASES = 10;
 // Interview up to 20, verified certificates +5 each (max 20), verified
 // courses +5 each (max 15), completed cases +1 per 10 cases (max 25,
 // weekly-double weeks count double), client rating average x4 (max 20).
+// v2.1.14 — ATS CV (owner-approved 29 Nov 2026): the CV-derived points
+// are 45 = certificates 20 + courses 15 + CV completeness 10 (10
+// one-point checklist items over the STRUCTURED CV fields: name, phone,
+// qualification, licence, valid national ID, experience years,
+// languages, workplace, professional summary, CV file on record).
+// Certificate/course points count ONLY after ADMIN verification
+// (unchanged rule — see points.js countVerified).
+// Component maxima sum to 110 (45 CV + 20 interview + 25 cases + 20
+// rating); the TOTAL is capped at 100 (see points.js computePoints),
+// so the 0–100 scale and the 40/70 tier thresholds never move.
 // Tiers: 0–39 Starter (15%), 40–69 Pro (12%), 70+ Elite (8%).
 const POINTS = {
   interview: { excellentMin: 30, excellentPts: 20, passPts: 15, manualReviewPts: 10 },
   certificateEach: 5, certificateMax: 20,
   courseEach: 5, courseMax: 15,
+  completenessMax: 10,
   casesPer10: 1, casesMax: 25,
   ratingMultiplier: 4, ratingMax: 20,
   tiers: [{ min: 0, tier: 'Starter' }, { min: 40, tier: 'Pro' }, { min: 70, tier: 'Elite' }],
@@ -363,6 +479,29 @@ const VOUCHER_AMOUNT_EGP = 50;
 const VOUCHER_MIN_BOOKING_EGP = 300;
 const VOUCHER_VALID_DAYS = 60;
 const VOUCHER_EVERY_N_VISITS = 4;
+
+// v2.1.14 — provider bag (owner decision 29 Nov 2026): the app sells
+// the 10-visit bag to the provider for 3,150 EGP, repaid from Thursday
+// settlements: 250 EGP/week for 12 weeks + 150 EGP in week 13. The bag
+// stays APP property until fully paid; if the provider leaves before
+// payoff they return the bag or the remainder is deducted from their
+// final settlement (see bag helpers in routes.js).
+const BAG_PRICE_EGP = 3150;
+const BAG_WEEKLY_INSTALLMENT_EGP = 250;
+const BAG_FINAL_WEEK_EGP = 150;
+const BAG_INSTALLMENT_WEEKS = 12;
+
+// v2.1.14 — first-visit discount + referral credit (owner-approved
+// 29 Nov 2026). BOTH are app-funded; the provider is ALWAYS paid on
+// the FULL price (the discount comes out of the app's share, exactly
+// like a loyalty voucher). First visit: 20% off the first local
+// booking of a new El Quseir patient, capped at 50 EGP, once per
+// patient. Referral: 50 EGP credit to the referrer AND 50 EGP to the
+// new patient when the referred patient's first booking is released;
+// the credit is a voucher (min booking 300 EGP, 60 days).
+const FIRST_VISIT_DISCOUNT_PCT = 20;
+const FIRST_VISIT_DISCOUNT_CAP_EGP = 50;
+const REFERRAL_CREDIT_EGP = 50;
 
 // ---------------------------------------------------------------- distance fee
 // El Quseir bands (EGP), per SPEC §4. distance_km is a client-supplied
@@ -384,17 +523,37 @@ function distanceFee(distanceKm, transport) {
   return { contract_required: false, fee_egp: fee, band, transport: transport || 'none' };
 }
 
+// v2.1.14 — price of a service in a given commission band (phase).
+// Phase 0 = the launch prices in SERVICES. Later phases override only
+// the §8 services (PRICE_PHASE_OVERRIDES); anything else keeps its
+// launch price. 'npwt' is not a SERVICES entry — its launch price is
+// NPWT_DRESSING_EGP. Out-of-range phaseIndex falls back to phase 0.
+function priceForPhase(serviceCode, phaseIndex) {
+  const idx = Number.isInteger(phaseIndex) && phaseIndex >= 0 && phaseIndex < PRICE_PHASE_OVERRIDES.length ? phaseIndex : 0;
+  const override = PRICE_PHASE_OVERRIDES[idx][serviceCode];
+  if (override != null) return override;
+  if (serviceCode === 'npwt') return NPWT_DRESSING_EGP;
+  const s = SERVICES[serviceCode];
+  return s ? s.price_egp : null;
+}
 function servicePriceEgp(serviceCode, opts = {}) {
   const s = SERVICES[serviceCode];
   if (!s) return null;
+  const phaseIndex = opts.phaseIndex;
   if (serviceCode === 'assistant') {
     const years = Number(opts.experienceYears);
     if (!Number.isFinite(years) || years < 0) return null;
     const band = s.experience_bands.find((b) => years >= b.min_years && years <= b.max_years);
-    return band ? band.price_egp : null;
+    if (!band) return null;
+    // v2.1.14 — the §8 phase price for assistants overrides ALL bands.
+    const idx = Number.isInteger(phaseIndex) && phaseIndex >= 0 && phaseIndex < PRICE_PHASE_OVERRIDES.length ? phaseIndex : 0;
+    const override = PRICE_PHASE_OVERRIDES[idx].assistant;
+    return override != null ? override : band.price_egp;
   }
-  // v2.1.13 price floor: no flat-priced service sells below 250 EGP.
-  return Math.max(s.price_egp, MIN_SERVICE_PRICE_EGP);
+  // v2.1.13 price floor: no flat-priced service sells below 250 EGP
+  // (all launch prices are 450+, so the floor is only a guard now).
+  const p = priceForPhase(serviceCode, phaseIndex);
+  return p == null ? null : Math.max(p, MIN_SERVICE_PRICE_EGP);
 }
 
 // ---------------------------------------------------------------- hotels
@@ -485,8 +644,8 @@ const ENGLISH_CHECK = [
 // TERMS-AND-CONDITIONS.md. The server is the source of truth for the
 // current version: clients must send acceptedTerms=true with this
 // version or registration / booking creation is rejected (400).
-const TERMS_VERSION = '1.0';
-const TERMS_UPDATED_AT = '2026-11-25';
+const TERMS_VERSION = '1.1';
+const TERMS_UPDATED_AT = '2026-11-29';
 const TERMS_AR = `الشروط والأحكام — شفاء كير (الإصدار 1.0، 25 نوفمبر 2026)
 
 1) ما هو شفاء كير؟
@@ -510,7 +669,7 @@ const TERMS_AR = `الشروط والأحكام — شفاء كير (الإصد�
 - طرق الدفع الحالية: كاش بإيصال عند الزيارة، أو InstaPay. الحساب البنكي والبوابات الإلكترونية قادمة لاحقًا.
 - رسوم المسافة: 0–6 كم بدون إضافة، 6–10 كم +100 جنيه، 10–20 كم +200، 20–35 كم +350، عند 35 كم +500، وأكثر من 35 كم تعاقد خاص فقط. إن وفّر العميل مواصلة ذهاب وعودة لمقدم الخدمة فلا رسم مسافة.
 - التسوية الأسبوعية كل يوم خميس: يُعرض دفتر حساب يوضح ما للتطبيق وما لمقدم الخدمة، وحتى لو تحصّل مقدم الخدمة كاش بيده يظهر عليه ما للتطبيق ويدفعه في التسوية.
-- عمولة التطبيق: يأخذ مقدم الخدمة الإجمالي، والتطبيق يأخذ نسبته فقط: Starter 15%، Pro 12%، Elite 8% (معكوسة: كلما تطوّر مقدم الخدمة قلّت عمولته) + بونص حجم شهري نقدي: 500 جنيه عند 15 حالة مكتملة، 1,000 جنيه عند 30 حالة، 1,500 جنيه عند 60 حالة (أعلى شريحة فقط، وليست تراكمية)، يُصرف مع التسوية الأسبوعية. وفي شهور العروض الترويجية (بحد أقصى شهرين في السنة، تُعلن مسبقًا) قد تُخفَّض العمولة أو تُلغى تمامًا (0%)، ويتوقف البونص النقدي مؤقتًا في شهور العمولة صفر بينما تستمر الألقاب. وقسائم ولاء المرضى: بعد كل 4 زيارات مكتملة مدفوعة يحصل المريض تلقائيًا على قسيمة خصم 50 جنيهًا لزيارته التالية (صالحة 60 يومًا، لحد أدنى للحجز 300 جنيه، قسيمة واحدة لكل حجز)، يموّلها التطبيق بالكامل، ويأخذ مقدم الخدمة سعره كاملًا (العمولة تُحسب على السعر الكامل قبل الخصم). نسب العمولات والبونص تفاصيل داخلية لا تظهر في إعلانات المرضى.
+- عمولة التطبيق متدرجة حسب حجم التطبيق الشهري (معكوسة: كلما تطوّر مقدم الخدمة قلّت عمولته، وكلما كبر التطبيق قلّت العمولة): عند الإطلاق Starter 30%، Pro 25%، Elite 20%، ثم تنخفض بعد شهرين متتاليين فوق الحد — 28/23/18 عند 150–199 زيارة/شهر، 25/20/15 عند 200–299، 20/17/13 عند 300–399 — حتى 15/12/8 عند 400 زيارة/شهر أو أكثر، ولا تعود للارتفاع أبدًا. الباقات الشهرية عمولتها ثابتة 15/12/8 من أول يوم + بونص حجم شهري نقدي: 500 جنيه عند 15 حالة مكتملة، 1,000 جنيه عند 30 حالة، 1,500 جنيه عند 60 حالة (أعلى شريحة فقط، وليست تراكمية)، يُصرف مع التسوية الأسبوعية. وفي شهور العروض الترويجية (بحد أقصى شهرين في السنة، تُعلن مسبقًا) قد تُخفَّض العمولة أو تُلغى تمامًا (0%)، ويتوقف البونص النقدي مؤقتًا في شهور العمولة صفر بينما تستمر الألقاب. وقسائم ولاء المرضى: بعد كل 4 زيارات مكتملة مدفوعة يحصل المريض تلقائيًا على قسيمة خصم 50 جنيهًا لزيارته التالية (صالحة 60 يومًا، لحد أدنى للحجز 300 جنيه، قسيمة واحدة لكل حجز)، يموّلها التطبيق بالكامل، ويأخذ مقدم الخدمة سعره كاملًا (العمولة تُحسب على السعر الكامل قبل الخصم). نسب العمولات والبونص تفاصيل داخلية لا تظهر في إعلانات المرضى.
 
 5) ميثاق الاحترام
 - يعامل كل طرف الآخر باحترام كامل: لا إهانة لفظية أو تحرش أو تهديد، والالتزام بموعد الزيارة وتجهيز المكان.
@@ -549,8 +708,8 @@ const TERMS_AR = `الشروط والأحكام — شفاء كير (الإصد�
 12) الباقات الشهرية
 - الباقة الشهرية = 26 يوم رعاية + 4 أيام إجازة للممرض (شهر العمل المصري: 26 يومًا + 4 أيام).
 - الأسعار المعروضة للباقات «تبدأ من» وليست ثابتة: السعر النهائي بعرض سعر مكتوب من الإدارة بعد تقييم الحالة (ما يعاني منه المريض، التشخيص، العلاج، والاحتياجات). يقدّم العميل طلب باقة بتفاصيل الحالة، وتحدد الإدارة السعر النهائي، ويراه العميل ويقبل أو يرفض.
-- سلم مستويات الرعاية: **مساعد تمريض** (رعاية أساسية: استحمام/إطعام/حركة/مرافقة/علامات حيوية) 12 ساعة 350 جنيه/يوم ← باقة 8,000 (بدل 9,100)، و24 ساعة 600 ← 13,700 (بدل 15,600)؛ **فني تمريض** (تمريض عادي: غيارات/حقن/كانيولا/قساطر) 12 ساعة 550 ← 12,600 (بدل 14,300)، و24 ساعة 950 ← 21,700 (بدل 24,700)؛ **أخصائي تمريض** (متقدم/معقد: NPWT وإجراءات عالية الخطورة) 12 ساعة 750 ← 17,200 (بدل 19,500)، و24 ساعة 1,250 ← 28,600 (بدل 32,500)؛ باقات المسنين 12 ساعة: متحرك 8,000 (بدل 9,100) و قعيد 12,600 (بدل 14,300) — وهذه الأسعار «تبدأ من» فقط: سعر باقة المسنين النهائي يعتمد على **علاج المسن وأدويته وحالته الصحية** إضافة إلى حركته والمستوى الذي يحتاجه، وتحدده الإدارة في عرض السعر المكتوب بعد تقييم الحالة. لذلك يلتقط نموذج طلب باقة المسنين العلاج/الأدوية والحالة الصحية صراحةً (إلزامي) إلى جانب الحركة والاحتياجات. تحدد الإدارة في عرض السعر المستوى الذي تستدعيه الحالة فعلًا، ولا يعمل أي مستوى فوق مؤهله أبدًا. شيفت اليوم الواحد (خارج الباقة) يبقى 12 ساعة 500 و24 ساعة 850 — اليوم المنفرد أغلى من اليوم داخل شهر مضمون.
-- عرض شهر الإطلاق (لفترة محدودة يعلنها التطبيق مسبقًا): شيفت اليوم الواحد (12 ساعة / 24 ساعة) بسعر العرض 500 / 850 جنيهًا، ويحصل مقدم الخدمة على حصته كأن السعر المرجعي 700 (12 ساعة) / 1,200 (24 ساعة) بالجنيه المصري — والتطبيق يموّل الفرق كاملًا من حسابه كاستثمار إطلاق، فلا يتحمل الممرض أي خصم بسبب العرض. العرض على شيفتات اليوم الواحد فقط، ولا يشمل الباقات الشهرية أو أي خدمة أخرى.
+- سلم مستويات الرعاية: **مساعد تمريض** (رعاية أساسية: استحمام/إطعام/حركة/مرافقة/علامات حيوية) 12 ساعة 350 جنيه/يوم ← باقة 8,000 (بدل 9,100)، و24 ساعة 600 ← 13,700 (بدل 15,600)؛ **فني تمريض** (تمريض عادي: غيارات/حقن/كانيولا/قساطر) 12 ساعة 550 ← 12,600 (بدل 14,300)، و24 ساعة 950 ← 21,700 (بدل 24,700)؛ **أخصائي تمريض** (متقدم/معقد: NPWT وإجراءات عالية الخطورة) 12 ساعة 750 ← 18,400 (بدل 19,500)، و24 ساعة 1,250 ← 28,600 (بدل 32,500)؛ باقات المسنين 12 ساعة: متحرك 8,000 (بدل 9,100) و قعيد 12,600 (بدل 14,300) — وهذه الأسعار «تبدأ من» فقط: سعر باقة المسنين النهائي يعتمد على **علاج المسن وأدويته وحالته الصحية** إضافة إلى حركته والمستوى الذي يحتاجه، وتحدده الإدارة في عرض السعر المكتوب بعد تقييم الحالة. لذلك يلتقط نموذج طلب باقة المسنين العلاج/الأدوية والحالة الصحية صراحةً (إلزامي) إلى جانب الحركة والاحتياجات. تحدد الإدارة في عرض السعر المستوى الذي تستدعيه الحالة فعلًا، ولا يعمل أي مستوى فوق مؤهله أبدًا. شيفت اليوم الواحد (خارج الباقة) يبقى 12 ساعة 850 و24 ساعة 1,150 — اليوم المنفرد أغلى من اليوم داخل شهر مضمون.
+- أسعار الإطلاق (قائمة الأسعار المعتمدة عند الإطلاق، كلها مضاعفات 50 جنيهًا): شيفت اليوم الواحد 850 جنيهًا (12 ساعة) / 1,150 جنيهًا (24 ساعة)، والزيارة المنزلية القياسية 450 جنيهًا، وغيار الجرح 500 / 600 / 700 جنيه (جرح واحد / جرحان / 3 جروح)، وزيارة الطبيب العام 750 جنيهًا، وجلسة العلاج الطبيعي 600 جنيه، ورعاية ما بعد العمليات 800 جنيه (مرافقة كاملة من غرفة العمليات حتى المنزل). الأسعار تنخفض مع نمو حجم التطبيق حسب قائمة أسعار كل مرحلة المعلنة في التطبيق.
 - باقات إقامة السياح (بالدولار/يورو في اليوم، وباقة 26 يومًا «تبدأ من»): مساعد $25/$45 ← $575/$1,030 (€530/€950)؛ فني $35/$60 ← $800/$1,375 (€735/€1,265)؛ أخصائي $45/$75 ← $1,030/$1,720 (€950/€1,580) — (12 ساعة/24 ساعة).
 - الأيام الأربعة الإضافية غير مشمولة افتراضيًا، ويضيفها العميل باختياره: ممرض بديل بالسعر اليومي العادي للمستوى، أو الممرض الأساسي إضافي بعلاوة 25% (تُعفى العلاوة في شهر عرض الإطلاق).
 - رسم المسافة مضمّن في سعر الباقة داخل مدينة القصير.
@@ -565,7 +724,7 @@ const TERMS_EN = `Terms & Conditions — Shifa Care (Version 1.0, 25 November 20
 1) Shifa Care is an independent home-medical platform in El Quseir, Red Sea, connecting patients with verified providers (nurse, nursing assistant, doctor). The medical service contract is between the patient and the provider directly; Shifa Care is a technical intermediary that connects them and takes its commission only, and does not itself provide the medical service. It is not a hospital or clinic. In any emergency call the ambulance on 123 immediately.
 2) Register with a real Egyptian phone number and true data. Forged documents mean a permanent ban. Your professional category is set from your certificates with human review.
 3) No circumvention: all bookings, payments and communication happen inside the app only. Exchanging personal phone numbers, agreeing visits or prices outside the app, or taking cash outside the app is forbidden. In-app chat closes 24 hours after the visit; messages containing phone numbers are rejected automatically.
-4) Fixed published prices, no bargaining. Payment is held in escrow and released to the provider only after completion, patient confirmation and review (or one hour after confirmation with no review and no complaint), and stays held for the 24-hour complaint window before final payout. Weekly settlement every Thursday. App commission (reversed: the more a provider develops, the lower their commission): Starter 15%, Pro 12%, Elite 8% + monthly volume bonus: 500 EGP at 15 completed cases, 1,000 EGP at 30, 1,500 EGP at 60 (highest tier only), paid with the Thursday settlement. In promo months (max 2 per year, announced in advance) the commission may be reduced or set to 0%; cash volume bonuses pause in 0%-commission months while titles continue. Patient loyalty vouchers: after every 4 completed paid visits the patient automatically receives a 50 EGP voucher for the next visit (valid 60 days, minimum booking 300 EGP, one voucher per booking), fully funded by the app; the provider's share is always computed on the full pre-discount price.
+4) Fixed published prices, no bargaining. Payment is held in escrow and released to the provider only after completion, patient confirmation and review (or one hour after confirmation with no review and no complaint), and stays held for the 24-hour complaint window before final payout. Weekly settlement every Thursday. App commission is volume-stepped (reversed: the more a provider develops, the lower their commission, and the bigger the app grows, the lower the commission): at launch Starter 30%, Pro 25%, Elite 20%, stepping down after two consecutive months above the threshold — 28/23/18 at 150–199 visits/month, 25/20/15 at 200–299, 20/17/13 at 300–399 — to 15/12/8 at 400+ visits/month, never stepping back up. Monthly packages always pay the fixed 15/12/8 from day one + monthly volume bonus: 500 EGP at 15 completed cases, 1,000 EGP at 30, 1,500 EGP at 60 (highest tier only), paid with the Thursday settlement. In promo months (max 2 per year, announced in advance) the commission may be reduced or set to 0%; cash volume bonuses pause in 0%-commission months while titles continue. Patient loyalty vouchers: after every 4 completed paid visits the patient automatically receives a 50 EGP voucher for the next visit (valid 60 days, minimum booking 300 EGP, one voucher per booking), fully funded by the app; the provider's share is always computed on the full pre-discount price.
 5) Respect Charter: full respect both ways, no abuse or threats, keep appointments. Violations mean a warning, then suspension.
 6) Cancellation only within 15 minutes of booking creation (full refund). Complaint window: 24 hours after completion; an accepted complaint is refunded in full.
 7) Safety and privacy: never photograph or share patient data outside the app. Infection control and vital-signs documentation are mandatory. In emergencies call 123. SOS button alerts admin during dangerous visits.
@@ -573,7 +732,7 @@ const TERMS_EN = `Terms & Conditions — Shifa Care (Version 1.0, 25 November 20
 9) Shifa Care is a technical intermediary only: the medical service contract is between the patient and the provider directly, and the app does not itself provide the medical service; the treating provider holds final clinical responsibility.
 10) Graduated penalties: recorded warning, temporary suspension (radar, acceptance and wallet closed), permanent ban with forfeiture of pending settlement for repeated or grave violations. You may appeal to admin within 7 days.
 11) Terms may change with in-app notice; continued use means acceptance, and you will be asked to confirm a new version before any new booking or registration.
-12) Monthly packages: a package = 26 days of care + 4 nurse days off (the Egyptian working month). Displayed package prices are indicative ("starting from") — the final price is a written admin quote after assessing the case (condition, diagnosis, treatment, needs); the patient submits a package request, admin sets the final price, and the patient accepts or declines. Care-level ladder: **nursing assistant** (basic care: bathing, feeding, movement, companionship, vitals) 12h 350 EGP/day → package 8,000 (instead of 9,100), 24h 600 → 13,700 (instead of 15,600); **nursing technician** (standard nursing: dressings, injections, cannula, catheters) 12h 550 → 12,600 (instead of 14,300), 24h 950 → 21,700 (instead of 24,700); **nursing specialist** (advanced/complex: NPWT and high-risk procedures) 12h 750 → 17,200 (instead of 19,500), 24h 1,250 → 28,600 (instead of 32,500); elderly 12h packages: mobile 8,000 (instead of 9,100), bedridden 12,600 (instead of 14,300) — these are "starting from" only: the final elderly package price depends on the **elderly person's treatment/medications and condition** in addition to mobility and the level needed, and the admin sets it in the written quote after assessing the case. The elderly package request form therefore captures treatment/medications and condition explicitly (required) alongside mobility and needs. The admin confirms the level the case actually needs in the quote, and no level ever works above its qualification. A single-day (non-package) shift stays 12h 500 / 24h 850 — a single day costs more than a day inside a guaranteed month. Launch-month offer (for a limited period announced in advance in the app): a single-day shift (12h / 24h) is offered at 500 / 850 EGP, and the provider still receives their share as if the price were 700 / 1,200 EGP — the app funds the full difference from its own account as a launch investment, so the provider loses nothing because of the offer. The offer covers single-day shifts only, not monthly packages or any other service. Tourist residence packages (per day in USD/EUR, 26-day package "starting from"): assistant $25/$45 → $575/$1,030 (€530/€950); technician $35/$60 → $800/$1,375 (€735/€1,265); specialist $45/$75 → $1,030/$1,720 (€950/€1,580) — (12h/24h). The 4 extra days are not included by default: a substitute nurse at the level's normal daily rate, or the main nurse as overtime at a +25% premium (premium waived in the launch-offer month). The distance fee is included inside El Quseir. Payment: the full month is paid upfront into escrow; the provider is paid weekly every Thursday for completed days only; completed days already settled are not refundable. Cancellation: before the package starts = full refund; after the start = refund of the remaining days at the package daily rate (package price ÷ 26); unworked extra days are refunded as well. The app commission on packages is the usual tier rate (Starter 15%, Pro 12%, Elite 8%) on the final package price.
+12) Monthly packages: a package = 26 days of care + 4 nurse days off (the Egyptian working month). Displayed package prices are indicative ("starting from") — the final price is a written admin quote after assessing the case (condition, diagnosis, treatment, needs); the patient submits a package request, admin sets the final price, and the patient accepts or declines. Care-level ladder: **nursing assistant** (basic care: bathing, feeding, movement, companionship, vitals) 12h 350 EGP/day → package 8,000 (instead of 9,100), 24h 600 → 13,700 (instead of 15,600); **nursing technician** (standard nursing: dressings, injections, cannula, catheters) 12h 550 → 12,600 (instead of 14,300), 24h 950 → 21,700 (instead of 24,700); **nursing specialist** (advanced/complex: NPWT and high-risk procedures) 12h 750 → 18,400 (instead of 19,500), 24h 1,250 → 28,600 (instead of 32,500); elderly 12h packages: mobile 8,000 (instead of 9,100), bedridden 12,600 (instead of 14,300) — these are "starting from" only: the final elderly package price depends on the **elderly person's treatment/medications and condition** in addition to mobility and the level needed, and the admin sets it in the written quote after assessing the case. The elderly package request form therefore captures treatment/medications and condition explicitly (required) alongside mobility and needs. The admin confirms the level the case actually needs in the quote, and no level ever works above its qualification. A single-day (non-package) shift stays 12h 850 / 24h 1,150 — a single day costs more than a day inside a guaranteed month. Launch prices (the approved launch price list, all multiples of 50 EGP): a single-day shift is 850 EGP (12h) / 1,150 EGP (24h), a standard home visit is 450 EGP, wound dressing is 500 / 600 / 700 EGP (1 / 2 / 3 wounds), a GP home visit is 750 EGP, a physiotherapy session is 600 EGP, and post-operative care is 800 EGP (full accompaniment from the operating room to home). Prices step down as app volume grows, per the published phase price list in the app. Tourist residence packages (per day in USD/EUR, 26-day package "starting from"): assistant $25/$45 → $575/$1,030 (€530/€950); technician $35/$60 → $800/$1,375 (€735/€1,265); specialist $45/$75 → $1,030/$1,720 (€950/€1,580) — (12h/24h). The 4 extra days are not included by default: a substitute nurse at the level's normal daily rate, or the main nurse as overtime at a +25% premium (premium waived in the launch-offer month). The distance fee is included inside El Quseir. Payment: the full month is paid upfront into escrow; the provider is paid weekly every Thursday for completed days only; completed days already settled are not refundable. Cancellation: before the package starts = full refund; after the start = refund of the remaining days at the package daily rate (package price ÷ 26); unworked extra days are refunded as well. The app commission on packages is the usual tier rate (Starter 15%, Pro 12%, Elite 8%) on the final package price.
 
 By using the app you confirm you have read, understood and fully accepted these Terms & Conditions.`;
 
@@ -2650,8 +2809,11 @@ const DANGER_SIGNS = [
 
 module.exports = {
   SERVICES, TOURIST_SERVICES, TOURIST_URGENT_EXTRA, EXTRA_LANGUAGE_BONUS,
-  TIERS, VOLUME_BONUS_TIERS, VOUCHER_AMOUNT_EGP, VOUCHER_MIN_BOOKING_EGP,
+  TIERS, COMMISSION_SCHEDULE, PRICE_PHASE_OVERRIDES, NPWT_DRESSING_EGP, VOLUME_BONUS_TIERS, VOUCHER_AMOUNT_EGP, VOUCHER_MIN_BOOKING_EGP,
+  CITIES, CITY_IDS, DEFAULT_CITY, isValidCity, cityById,
   VOUCHER_VALID_DAYS, VOUCHER_EVERY_N_VISITS,
+  BAG_PRICE_EGP, BAG_WEEKLY_INSTALLMENT_EGP, BAG_FINAL_WEEK_EGP, BAG_INSTALLMENT_WEEKS,
+  FIRST_VISIT_DISCOUNT_PCT, FIRST_VISIT_DISCOUNT_CAP_EGP, REFERRAL_CREDIT_EGP,
   HIGH_RISK_SERVICES, HIGH_RISK_CHECKLIST, HIGH_RISK_CHECKLIST_LABELS, isHighRiskService,
   MIN_SERVICE_PRICE_EGP, NURSE_ONLY_SERVICES, isNurseOnlyService,
   VOLUME_BONUS_TIERS, WEEKLY_DOUBLE_THRESHOLD, STAY_BONUS_EGP, STAY_BONUS_DAYS, STAY_BONUS_MIN_CASES, POINTS,
@@ -2663,5 +2825,5 @@ module.exports = {
   MONTHLY_PACKAGES, TOURIST_PACKAGES, PACKAGE_LEVELS, PACKAGE_DAYS, PACKAGE_OFF_DAYS, PACKAGE_OVERTIME_PREMIUM_PCT,
   LAUNCH_OFFER_REFERENCE,
   packageExtraDaysPrice, packageExtraDailyRate, packageDailyRateIn, packagePriceIn, PACKAGE_CONDITIONS, PACKAGE_NEEDS,
-  distanceFee, servicePriceEgp,
+  distanceFee, servicePriceEgp, priceForPhase,
 };
