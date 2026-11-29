@@ -406,6 +406,11 @@ class Store {
     const out = {
       id: p.id, demo: !!p.demo, name: p.name, role: p.role,
       providerType: p.providerType || p.role,
+      // v2.1.15 — doctor-join: the doctor's specialty (e.g. "طب عام").
+      // A professional, public-facing attribute like the role itself;
+      // the admin sees it in the applications queue, and patients will
+      // see it on doctor listings. Null for non-doctors.
+      specialty: (p.cv && p.cv.specialty) || null,
       tier: p.tier, status: p.status, nationalIdLast4: p.nationalIdLast4,
       city: p.city || 'el-quseir', // v2.1.14 (item 11) — provider's city; lists filter by it
       licenseLast4: p.licenseLast4, certificates: p.certificates || [],

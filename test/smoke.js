@@ -9,7 +9,7 @@ const { spawn } = require('child_process');
 
 // v2.1.1: correct answers come from the server catalog (the test knows
 // the bank, not the API — the API never leaks 'correct' or red flags).
-const { MCQ, ENGLISH_CHECK, LANGUAGE_TESTS, LANGUAGE_TEST_TOPICS, priceForPhase } = require('../src/catalog');
+const { MCQ, ENGLISH_CHECK, LANGUAGE_TESTS, LANGUAGE_TEST_TOPICS, INTERVIEW_ROLE_QUESTIONS, priceForPhase } = require('../src/catalog');
 const { isoWeekKey } = require('../src/points'); // §39: move a settlement to last week
 const LANG_CORRECT = {}; for (const [lang, qs] of Object.entries(LANGUAGE_TESTS)) for (const q of qs) LANG_CORRECT[`${lang}:${q.id}`] = q.correct;
 
@@ -2335,9 +2335,9 @@ async function main() {
       const ua = (obj) => run(`__out = updateAvailable(${JSON.stringify(obj)});`);
       check('§28 update: no latestApp -> no update', ua(null) === false);
       check('§28 update: code 0 / empty URL -> no update', ua({ code: 0, apkUrl: '' }) === false);
-      check('§28 update: same code -> no update', ua({ code: 28, apkUrl: 'https://x/app.apk' }) === false);
-      check('§28 update: newer code + URL -> update', ua({ code: 29, apkUrl: 'https://x/app.apk' }) === true);
-      check('§28 update: newer code but no URL -> no update', ua({ code: 29, apkUrl: '' }) === false);
+      check('§28 update: same code -> no update', ua({ code: 29, apkUrl: 'https://x/app.apk' }) === false);
+      check('§28 update: newer code + URL -> update', ua({ code: 30, apkUrl: 'https://x/app.apk' }) === true);
+      check('§28 update: newer code but no URL -> no update', ua({ code: 30, apkUrl: '' }) === false);
       const dc = (obj) => run(`__out = updateDialogConfig(${JSON.stringify(obj)});`);
       check('§28 update dialog: optional update can be postponed', dc({ code: 22, version: '2.1.8', apkUrl: 'https://x', force: false }).hideCancel === false);
       check('§28 update dialog: forced update cannot be postponed', dc({ code: 22, version: '2.1.8', apkUrl: 'https://x', force: true }).hideCancel === true);
@@ -2438,7 +2438,7 @@ async function main() {
     check('§28 terms page shows a prominent scroll-to-accept hint', webJs.includes('termsScrollMust') && webJs.includes('termsScrollHintBox'), 'no prominent terms hint');
     check('§28 last-screen restore is wired (save on navigate, restore at boot)', webJs.includes('saveLastScreen(hash)') && webJs.includes('restoreLastScreen'), 'last-screen restore not wired');
     check('§28 update checker runs after bootstrap on launch', webJs.includes('await loadBootstrap(); checkForAppUpdate();'), 'update check not wired');
-    check('§28 version header is v2.1.14 code 28', webJs.includes('v2.1.14, code 28'), 'header not bumped');
+    check('§28 version header is v2.1.15 code 29', webJs.includes('v2.1.15, code 29'), 'header not bumped');
   }
 
   // --- §29. v2.1.8: password-gated login + push de-automation + responsive layout ---
@@ -2603,12 +2603,12 @@ async function main() {
   // 29f. Version header + responsive layout (360–430px audit).
   {
     const webJs = fs.readFileSync(path.join(__dirname, '..', '..', 'web', 'app.js'), 'utf8');
-    check('§29 version header is v2.1.14 code 28', webJs.includes('v2.1.14, code 28'), 'header not bumped');
-    check('§29 APP_VERSION_CODE is 27 / NAME is 2.1.13', webJs.includes('const APP_VERSION_CODE = 28;') && webJs.includes('const APP_VERSION_NAME = "2.1.14";'), 'version constants not bumped');
+    check('§29 version header is v2.1.15 code 29', webJs.includes('v2.1.15, code 29'), 'header not bumped');
+    check('§29 APP_VERSION_CODE is 29 / NAME is 2.1.15', webJs.includes('const APP_VERSION_CODE = 29;') && webJs.includes('const APP_VERSION_NAME = "2.1.15";'), 'version constants not bumped');
     check('§29 footer shows the installed version in-app', webJs.includes('v${APP_VERSION_NAME} (${APP_VERSION_CODE})'), 'footer has no version');
     const css = fs.readFileSync(path.join(__dirname, '..', '..', 'web', 'style.css'), 'utf8');
     check('§29 CSS: no horizontal page scroll (overflow-x clip safety net)', css.includes('overflow-x: clip'), 'no overflow-x guard');
-    check('§29 CSS: topbar compacts at <=520px (smaller logo, tagline hidden)', css.includes('.topbar .brand small { display: none; }') && css.includes('.topbar .logo { width: 36px;'), 'topbar not compacted');
+    check('§29 CSS: topbar compacts at <=520px (smaller logo, tagline hidden)', css.includes('.topbar .brand small { display: none; }') && css.includes('.topbar .logo { width: 32px;'), 'topbar not compacted');
     check('§29 CSS: OTP boxes shrink at <=400px (fit a 360px card)', css.includes('.otp-box input { width: 40px; height: 48px;'), 'OTP boxes not shrunk');
     check('§29 CSS: role/service grids use two columns on phones', css.includes('minmax(150px, 1fr)') && css.includes('minmax(160px, 1fr)'), 'grids still single-column');
     check('§29 CSS: long tables scroll inside themselves', css.includes('table.tbl') && css.includes('display: block; overflow-x: auto;'), 'tables can overflow');
@@ -2687,19 +2687,20 @@ async function main() {
     check('§30 sheet search strings exist (ar + en)', webJs.includes('sheetSearch') && webJs.includes('sheetNoResults'), 'sheet i18n missing');
     check('§30 date/time normalizers are wired into every submit', webJs.includes('normalizeAllDateTimeFields()') && (webJs.match(/normalizeAllDateTimeFields\(\);/g) || []).length >= 7, 'submit normalization missing');
     check('§30 pickService keeps the sheet label in sync', webJs.includes('setAppSelectValue("bkService", id)'), 'pickService still sets the raw select value');
-    // 30c. File inputs: the 9 receipt/certificate uploads remain — the
+    // 30c. File inputs: the 10 receipt/certificate uploads remain — the
     // system chooser is a full activity, not a WebView popup, and there
     // is no in-app replacement without the Capacitor Camera plugin.
-    const fileIds = ['bkReceipt', 'tuReceipt', 'npReceipt', 'poReceipt', 'prCerts', 'docFile'];
+    // v2.1.15: the 10th is drCerts (doctor-join certificate upload).
+    const fileIds = ['bkReceipt', 'tuReceipt', 'npReceipt', 'poReceipt', 'prCerts', 'drCerts', 'docFile'];
     // trackReceipt is dynamic (trackReceipt_<bookingId>, one input per
     // booking in the list) — match the prefix, not a literal id.
-    check('§30 all 9 file inputs are the known receipt/certificate uploads', fileIds.every((id) => webJs.includes(`id="${id}"`)) && webJs.includes('trackReceipt_') && (webJs.match(/type="file"/g) || []).length === 9, `file inputs: ${(webJs.match(/type="file"/g) || []).length}`);
+    check('§30 all 10 file inputs are the known receipt/certificate uploads', fileIds.every((id) => webJs.includes(`id="${id}"`)) && webJs.includes('trackReceipt_') && (webJs.match(/type="file"/g) || []).length === 10, `file inputs: ${(webJs.match(/type="file"/g) || []).length}`);
     // 30d. Safe-area topbar + sheet styles in CSS.
     check('§30 CSS: topbar respects the Android safe area', css.includes('env(safe-area-inset-top'), 'no safe-area rule');
     check('§30 CSS: option-sheet field + list styles exist', css.includes('.app-select') && css.includes('.opt-item') && css.includes('.opt-search'), 'sheet styles missing');
     check('§30 CSS: large complaint rows exist', css.includes('.opt-list.opt-large .opt-item'), 'large-row styles missing');
     // 30e. Version header.
-    check('§30 version header is v2.1.14 code 28', webJs.includes('v2.1.14, code 28') && webJs.includes('const APP_VERSION_CODE = 28;') && webJs.includes('const APP_VERSION_NAME = "2.1.14";'), 'header not bumped');
+    check('§30 version header is v2.1.15 code 29', webJs.includes('v2.1.15, code 29') && webJs.includes('const APP_VERSION_CODE = 29;') && webJs.includes('const APP_VERSION_NAME = "2.1.15";'), 'header not bumped');
     // 30g. The v2.1.9 interview SyntaxError (found by the zero-defect
     // tap-through): three radios embedded JSON.stringify (double
     // quotes) inside a DOUBLE-quoted inline handler — the attribute
@@ -2772,7 +2773,7 @@ async function main() {
     check('§31 broadcast tab shows accounts/devices/audience', webJs.includes('broadcastAccounts') && webJs.includes('broadcastAudience') && webJs.includes('d.broadcastAccounts'), 'broadcast tab labels missing');
     check('§31 broadcast i18n exists in both languages', webJs.includes('broadcastAccounts: "حسابات مسجلة"') && webJs.includes('broadcastAccounts: "Registered accounts"') && webJs.includes('broadcastAudience: "جمهور البث"') && webJs.includes('broadcastAudience: "Broadcast audience"'), 'broadcast i18n missing');
     // 31d. Version bump.
-    check('§31 app.js header + APP_VERSION_NAME are 2.1.14 / code 28', webJs.includes('v2.1.14, code 28') && webJs.includes('const APP_VERSION_NAME = "2.1.14"'), 'version not bumped');
+    check('§31 app.js header + APP_VERSION_NAME are 2.1.15 / code 29', webJs.includes('v2.1.15, code 29') && webJs.includes('const APP_VERSION_NAME = "2.1.15"'), 'version not bumped');
     // 31e. Dashboard counts: the true audience equals the dry-run users
     // count, and it always includes the registered accounts (the v2.1.9
     // 0/0 bug: broadcastUsers counted only phones with an FCM device, so
@@ -2946,7 +2947,7 @@ async function main() {
     check('§34 broadcast form has an in-app clear button', webJs34.includes('onclick="clearBroadcastForm()"') && webJs34.includes('t("broadcastClear")'), 'clear button missing');
     check('§34 broadcastClear i18n exists in both languages', webJs34.includes('broadcastClear: "مسح الرسالة"') && webJs34.includes('broadcastClear: "Clear message"'), 'clear i18n missing');
     check('§34 broadcast title/body text and flow unchanged', webJs34.includes('id="bcTitle"') && webJs34.includes('id="bcBody"') && webJs34.includes('window.sendBroadcast = async function (dryRun)'), 'broadcast form/flow changed');
-    check('§34 version header is v2.1.14 code 28', webJs34.includes('v2.1.14, code 28') && webJs34.includes('const APP_VERSION_CODE = 28;') && webJs34.includes('const APP_VERSION_NAME = "2.1.14";'), 'version not bumped');
+    check('§34 version header is v2.1.15 code 29', webJs34.includes('v2.1.15, code 29') && webJs34.includes('const APP_VERSION_CODE = 29;') && webJs34.includes('const APP_VERSION_NAME = "2.1.15";'), 'version not bumped');
     // 34c. Static: the native guard exists in MainActivity.
     const main34 = fs.readFileSync(path.join(__dirname, '..', '..', 'android', 'android', 'app', 'src', 'main', 'java', 'com', 'shifacare', 'elquseir', 'MainActivity.java'), 'utf8');
     check('§34 MainActivity aborts floating action modes at creation', main34.includes('public ActionMode onWindowStartingActionMode(ActionMode.Callback callback, int type)') && main34.includes('if (type == ActionMode.TYPE_FLOATING)') && main34.includes('return null;'), 'onWindowStartingActionMode guard missing');
@@ -3939,6 +3940,67 @@ async function main() {
         if (fs.existsSync(DATA39)) fs.unlinkSync(DATA39);
       }
     }
+  }
+
+  // --- §40 v2.1.15: topbar Android safe-area + no doctor in the provider field ---
+  {
+    console.log('\n[§40 topbar safe-area + provider field without doctor]');
+    const webJs40 = fs.readFileSync(path.join(__dirname, '..', '..', 'web', 'app.js'), 'utf8');
+    const css40 = fs.readFileSync(path.join(__dirname, '..', '..', 'web', 'style.css'), 'utf8');
+    const routes40 = fs.readFileSync(path.join(__dirname, '..', 'src', 'routes.js'), 'utf8');
+    check('§40 applyPlatformClass exists and is called at boot', webJs40.includes('function applyPlatformClass()') && webJs40.includes('applyPlatformClass();'), 'platform class missing');
+    check('§40 Android topbar guarantees 28px status-bar clearance', css40.includes('html.platform-android .topbar') && css40.includes('max(28px, env(safe-area-inset-top, 0px), var(--status-bar-h, 0px))'), 'android safe-area rule missing');
+    check('§40 SOS button is icon-only at <=400px (label span hides)', webJs40.includes('class="sos-label"') && css40.includes('.sos-btn .sos-label { display: none; }'), 'sos icon-only missing');
+    check('§40 notification badge keeps clearance from the SOS button', css40.includes('inset-inline-end: -2px'), 'badge still overhangs');
+    check('§40 topbar brand never wraps to two lines', /\.topbar \.brand \{[^}]*white-space: nowrap/.test(css40), 'brand nowrap missing');
+    check('§40 provider-type picker has no doctor option', !webJs40.includes('value: "doctor"'), 'doctor still in a picker');
+    check('§40 provider role card/intro no longer list a doctor', !webJs40.includes('مساعد تمريض / طبيب') && !webJs40.includes('nursing assistant / doctor') && !webJs40.includes('مساعد تمريض، أو طبيب') && !webJs40.includes('nursing assistant, or doctor'), 'doctor still in provider copy');
+    check('§40 public registration allowlist excludes doctor', routes40.includes("['assistant', 'nurse', 'physio']"), 'public allowlist still has doctor');
+    check('§40 admin role-update allowlist still accepts doctor (existing records)', routes40.includes("['assistant', 'nurse', 'doctor', 'physio']"), 'admin allowlist lost doctor');
+    const docProv = await registerProvider('01040000040', 'doctor');
+    check('§40 public provider registration as doctor -> 400', docProv.regStatus === 400, JSON.stringify(docProv.reg?.json)?.slice(0, 200));
+
+    // v2.1.15 (§40) — the doctor-join path: POST /api/providers/register-doctor
+    // with the same hard gates (qualification + licence + valid national ID +
+    // >=1 certificate + terms), the doctor interview bank, admin approval.
+    const drPhone = '01040000041';
+    await req('POST', '/api/otp/request', { body: { phone: drPhone, channel: 'whatsapp' } });
+    const drCode = await mockCode(drPhone);
+    const drV = await req('POST', '/api/otp/verify', { body: { phone: drPhone, code: drCode } });
+    const drTok = drV.json?.accessToken;
+    await req('POST', '/api/me/terms', { token: drTok, body: { acceptedTerms: true, termsVersion: '1.1' } });
+    const drReg = await req('POST', '/api/providers/register-doctor', { token: drTok, body: { ...TERMS,
+      name: 'Test Doctor', providerType: 'doctor', role: 'doctor',
+      nationalId: `290051502${drPhone.slice(-4)}1`, licenseNo: `LIC-DR-${drPhone.slice(-4)}`,
+      qualification: 'بكالوريوس طب وجراحة', specialty: 'طب عام',
+      certificates: [{ name: 'MBBS Certificate' }], city: 'el-quseir',
+    } });
+    check('§40 doctor-join endpoint registers a doctor (201)', drReg.status === 201, `status=${drReg.status} ${JSON.stringify(drReg.json || {}).slice(0, 200)}`);
+    const drId = drReg.json?.id;
+    const drToken = drReg.json?.tokens?.accessToken || drTok;
+    const drMe = await req('GET', '/api/providers/me', { token: drToken });
+    check('§40 doctor profile stores providerType doctor + specialty on the CV', drMe.json?.providerType === 'doctor' && drMe.json?.specialty === 'طب عام', JSON.stringify(drMe.json || {}).slice(0, 200));
+    const doctorBank = [...MCQ, ...INTERVIEW_ROLE_QUESTIONS.doctor];
+    const drStart = await req('POST', '/api/providers/interview/start', { token: drToken });
+    const drQs = drStart.json?.questions || [];
+    const drBankQs = drQs.filter((q) => INTERVIEW_ROLE_QUESTIONS.doctor.some((x) => x.id === q.id));
+    check('§40 doctor interview starts with 36 questions incl. doctor-bank questions', drStart.status === 200 && drQs.length === 36 && drBankQs.length >= 1, `status=${drStart.status} total=${drQs.length} doctor-bank=${drBankQs.length}`);
+    const drAnswers = {};
+    for (const q of drQs) {
+      const bankQ = doctorBank.find((x) => x.id === q.id);
+      const correctText = bankQ?.options.find((o) => o.key === bankQ.correct)?.text;
+      drAnswers[q.id] = q.options.findIndex((o) => o.text === correctText);
+    }
+    const drEn = {};
+    for (const q of (drStart.json?.englishCheck?.questions || [])) {
+      const bankQ = ENGLISH_CHECK.find((x) => x.id === q.id);
+      const correctText = bankQ?.options.find((o) => o.key === bankQ.correct)?.text;
+      drEn[q.id] = q.options.findIndex((o) => o.text === correctText);
+    }
+    const drSub = await req('POST', '/api/providers/interview/submit', { token: drToken, body: { attemptId: drStart.json.attemptId, answers: drAnswers, englishAnswers: drEn } });
+    check('§40 doctor passes the 36-question interview (all-correct)', drSub.status === 200 && drSub.json?.result === 'passed', `status=${drSub.status} result=${drSub.json?.result}`);
+    const drVer = await req('POST', `/api/admin/providers/${drId}/verify`, { token: adminToken, body: { role: 'doctor' } });
+    check('§40 admin verifies the doctor (role doctor)', drVer.status === 200 && drVer.json?.status === 'verified', `status=${drVer.status} ${drVer.json?.status}`);
   }
 
   // --- 14. logout / refresh revocation ---------------------------------

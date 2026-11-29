@@ -3995,7 +3995,18 @@ function duplicateNationalId(nationalId, exceptId) {
 function duplicateLicense(licenseNo, exceptId) {
   return Object.values(store.data.providers).some((x) => x.id !== exceptId && x.licenseHash && matchesSaltedHash(licenseNo, x.licenseHash));
 }
-router.post('/providers/register', requireAuth, (req, res) => {
+router.post('/providers/register', requireAuth, (req, res) => handleProviderRegister(req, res, null));
+// v2.1.15 (owner decision 29 Nov 2026) — "Join as a doctor" button on the
+// doctors page: doctors register through THIS dedicated endpoint, never
+// through the general provider field (which no longer offers 'doctor').
+// The endpoint forces providerType 'doctor' whatever the client sends;
+// every other gate is identical to the general path (terms, ATS gates,
+// interview, admin approval, points/tiers).
+router.post('/providers/register-doctor', requireAuth, (req, res) => handleProviderRegister(req, res, 'doctor'));
+// Shared core for both registration entry points. forcedType null means
+// "take the type from the body" (general path); a value forces that type
+// (doctor-join path).
+function handleProviderRegister(req, res, forcedType) {
   const b = normalizeBookingBody(req.body);
   const existing = store.getProviderByPhone(req.user.phone);
   // v2.1.13 (H16): a REJECTED application may re-register — the record
@@ -4020,8 +4031,16 @@ router.post('/providers/register', requireAuth, (req, res) => {
   if (b.name.length > 120) return bad(res, 400, 'name is too long (max 120 characters).');
   // v2.1.1: providerType is validated against an allowlist; role is
   // provisional until admin verification sets the verified role.
-  const providerType = b.providerType || b.role;
-  if (!['assistant', 'nurse', 'doctor', 'physio'].includes(providerType)) return bad(res, 400, 'providerType must be assistant, nurse, doctor or physio.');
+  // v2.1.15 (owner decision 29 Nov 2026): 'doctor' is NOT on the public
+  // list any more — doctors have their own tile/page since v2.1.14 and
+  // register only via POST /api/providers/register-doctor (the "Join as
+  // a doctor" button on the doctors page) or through the admin. The
+  // admin role-update endpoint keeps 'doctor' for existing/admin-set
+  // records (see §5816), and the interview bank, package-level gates
+  // and accept gates still understand the type.
+  const providerType = forcedType || (b.providerType || b.role);
+  const allowedTypes = forcedType ? [forcedType] : ['assistant', 'nurse', 'physio'];
+  if (!allowedTypes.includes(providerType)) return bad(res, 400, `providerType must be one of: ${allowedTypes.join(', ')}. Doctors register via the "Join as a doctor" button on the doctors page.`);
   if (isReservedId(String(providerType))) return bad(res, 400, 'Invalid providerType.');
   const nationalId = String(b.nationalId || '');
   const licenseNo = String(b.licenseNo || '');
@@ -4034,6 +4053,10 @@ router.post('/providers/register', requireAuth, (req, res) => {
   // (National ID / licence failures above are the same gates in their
   // older error shape; the qualification + certificate gates are new.)
   const qualification = String(b.qualification || (b.cv && b.cv.qualification) || '').trim();
+  // v2.1.15 — doctor-join only: the doctor's specialty (GP / cardiology /
+  // ...) is optional, stored on the CV so the admin sees it at review.
+  // The general path sends none, so this stays null there.
+  const specialty = String(b.specialty || '').trim().slice(0, 120);
   const gateFailed = [];
   if (!qualification || qualification.length < 2) gateFailed.push({ gate: 'qualification', message: 'Nursing qualification is required.' });
   const certCount = Array.isArray(b.certificates) ? b.certificates.filter((c) => (typeof c === 'string' ? c.trim() : (c && c.name ? String(c.name).trim() : ''))).length : 0;
@@ -4084,7 +4107,7 @@ router.post('/providers/register', requireAuth, (req, res) => {
       nationalIdHash: saltedSha256(nationalId), nationalIdLast4: nationalId.slice(-4),
       licenseHash: saltedSha256(licenseNo), licenseLast4: licenseNo.slice(-4),
       certificates, courses, languageCertificates, extraLanguages, claimedLanguages,
-      qualification, cv: { ...(existing.cv || {}), qualification },
+      qualification, cv: { ...(existing.cv || {}), qualification, specialty: specialty || (existing.cv && existing.cv.specialty) || null },
       termsAcceptedVersion: config.termsVersion, termsAcceptedAt: nowIso(),
       lastReevaluatedAt: nowIso(), // v2.1.14: new application restarts the 6-month clock
     });
@@ -4123,7 +4146,7 @@ router.post('/providers/register', requireAuth, (req, res) => {
     // v2.1.14 — ATS CV (structured): the qualification is a hard gate
     // at registration; the rest of the CV is filled in the provider's
     // CV form (POST /api/providers/me/cv) and feeds completeness.
-    qualification, cv: { qualification, experienceYears: null, workplace: null, summary: null, languages: claimedLanguages.slice() },
+    qualification, cv: { qualification, specialty: specialty || null, experienceYears: null, workplace: null, summary: null, languages: claimedLanguages.slice() },
     atsGates: null,
     // v2.1.14 — the 6-month periodic re-evaluation clock starts at
     // registration (the provider IS evaluated here: points are computed
@@ -4165,7 +4188,7 @@ router.post('/providers/register', requireAuth, (req, res) => {
   const { refreshTtlDays, authMethod } = authMethodForPhone(req.user.phone);
   const tokens = issueTokens({ phone: req.user.phone, role: 'provider', providerId: id }, undefined, { refreshTtlDays, authMethod });
   res.status(201).json({ ...store.publicProvider(p, { self: true, points: p.points }), next: 'Take the 36-question interview: POST /api/providers/interview/start', tokens: { ...tokens, token: tokens.accessToken, role: 'provider', providerId: id, phone: req.user.phone, authMethod } });
-});
+}
 
 router.get('/providers/me', requireAuth, requireRole('provider'), (req, res) => {
   const p = store.data.providers[req.user.providerId];
