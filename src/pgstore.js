@@ -3,7 +3,7 @@
 // WHY one row, not relational tables: every route in src/routes.js reads
 // and mutates `store.data.*` directly (an in-memory document), and the
 // file store has the same shape. A relational migration would rewrite all
-// 1,800 lines of routes.js and risk the escrow/anti-leakage logic. The
+// 1,800 lines of routes.js and risk the settlement-ledger/anti-leakage logic. The
 // document-in-Postgres approach changes ONLY durability: the same JSON
 // document that lived in data.json now lives in one Postgres row, so it
 // survives redeploys (data.json is wiped on every Railway redeploy).

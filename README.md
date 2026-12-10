@@ -77,7 +77,7 @@ Health check: `GET /health`.
 | `POST /bookings/:id/accept` | Locks commission % at accept time. |
 | `POST /bookings/:id/vitals` | BP, pulse, glucose, oxygen, temp — all mandatory before completion. |
 | `POST /bookings/:id/complete-provider` | Provider confirms before leaving. |
-| `GET /providers/wallet` | Per-booking ledger (app share vs provider share), next-Thursday settlement, cash-collected debt entries. Monthly volume bonus (500/1,000/1,500 EGP at 30/60/100 completed cases) + active promo. |
+| `GET /providers/wallet` | Per-booking ledger (app share vs provider share), next-Thursday settlement, cash-collected debt entries. Monthly volume bonus (500/1,000/1,500 EGP at 15/30/60 completed cases) + active promo. |
 | `GET /me/vouchers` | Patient loyalty vouchers: 50 EGP after every 4 completed paid visits (60 days, min booking 300 EGP, one per booking), auto-applied at booking. |
 | `POST /admin/promo` | Promo months (admin PIN): set/clear the live commission override (0–100%, null clears). Max 2 promo months per calendar year; 0% pauses the cash volume bonus (titles continue). |
 | `POST /jobs/sweep` | Admin. Auto-releases patient-confirmed bookings after 1 h with no review/complaint; flags visits open >120 min. Also runs on a 5-min in-process interval. |
@@ -195,7 +195,7 @@ production, move the store to persistent disk / a database before launch
   booking (`POST /api/bookings/:id/refer-doctor`, audit-logged).
   Directory is seeded EMPTY — admin adds real doctors with consent.
 - **Commissions (v2.0.9, live):** reversed — Starter 15% / Pro 12% /
-  Elite 8%, volume bonuses 500/1,000/1,500 EGP at 30/60/100 cases,
+  Elite 8%, volume bonuses 500/1,000/1,500 EGP at 15/30/60 cases,
   promo months (max 2/year), patient loyalty vouchers (50 EGP after
   every 4 completed paid visits, app-funded).
 

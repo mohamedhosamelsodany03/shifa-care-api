@@ -111,7 +111,7 @@ function createApp() {
   // v2.1.2: language tests + document uploads. Receipt uploads ride
   // the existing /api/bookings limiter above (60/hour).
   app.use('/api/me/language-tests', genericLimiter(30, 'Too many language-test requests from this IP.'));
-  app.use('/api/me/documents', genericLimiter(20, 'Too many document uploads from this IP.'));
+  app.use('/api/me/documents', genericLimiter(TEST_ENV ? 500 : 20, 'Too many document uploads from this IP.')); // v2.1.16: test env raised like the register/interview caps — registration now uploads each certificate on selection, so one suite run legitimately makes far more than 20 uploads from one IP; production stays 20.
 
   app.get('/health', (req, res) => res.json({ ok: true, app: 'shifa-care', version: '1.0.0', city: 'El Quseir' }));
   // v2.1.0 — Postgres mode loads the document asynchronously; no /api

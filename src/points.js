@@ -105,7 +105,7 @@ function computePoints(provider, bookings) {
   const mine = list.filter((b) => b.providerId === provider.id);
   // v2.1.1 (complete-provider points contract): a case counts once the
   // provider COMPLETES the visit (provider_confirmed and later states),
-  // not only once the escrow releases it — so completing a visit can
+  // not only once the settlement ledger releases it — so completing a visit can
   // cross a cases-points / weekly-double threshold and the completion
   // response can report the points earned. Release does not count it
   // again (same booking, counted once). Cancelled/refunded never count.
@@ -142,7 +142,20 @@ function computePoints(provider, bookings) {
   // average is still shown (ratingAvg) so the provider sees it.
   const ratingCounted = rated.length >= 5;
 
-  const interview = Math.max(0, Math.min(P.interview.excellentPts, provider.interviewPoints || 0));
+  // v2.1.16 (audit B15, step 6): the acceptance interview is an
+  // UNPROCTORED in-app multiple-choice test (see routes.js — every
+  // interview record carries interviewProctored: false). A pass is not
+  // trusted as a competence signal on its own: the earned interview
+  // points count ONLY once the provider's identity document (kind 'id')
+  // has been admin-verified (provider.identityVerified === true).
+  // Until then the points are HELD at 0 — the raw earned value stays
+  // on provider.interviewPoints and is released by the next points
+  // recompute after the admin verifies the identity document (the
+  // admin document-verify endpoint recomputes). interviewHeld +
+  // interviewHeldReason surface the hold to the admin / provider.
+  const interviewEarned = Math.max(0, Math.min(P.interview.excellentPts, provider.interviewPoints || 0));
+  const interviewHeld = interviewEarned > 0 && provider.identityVerified !== true;
+  const interview = interviewHeld ? 0 : interviewEarned;
   // v2.1.14 — certificates/courses count only while their verification
   // is FRESH (not expired, not stale past the 6-month cycle).
   const nowMs = Date.now();
@@ -160,7 +173,9 @@ function computePoints(provider, bookings) {
   const nextTier = tier === 'Elite' ? null : tier === 'Pro' ? 'Elite' : 'Pro';
   const nextMin = tier === 'Elite' ? null : tier === 'Pro' ? 70 : 40;
   return {
-    total, rawTotal, capped: rawTotal > 100, interview, certificates, courses, completeness: completeness.points, completenessItems: completeness.items, cases, rating,
+    total, rawTotal, capped: rawTotal > 100, interview, interviewEarned, interviewHeld,
+    interviewHeldReason: interviewHeld ? 'Interview points are held until the identity document (kind id) is admin-verified.' : null,
+    certificates, courses, completeness: completeness.points, completenessItems: completeness.items, cases, rating,
     tier, nextTier, pointsToNextTier: nextMin == null ? null : Math.max(0, nextMin - total),
     weeklyDoubleActive: weeklyCases >= cat.WEEKLY_DOUBLE_THRESHOLD,
     weeklyCases, totalCases, extraWeekly, ratingAvg,

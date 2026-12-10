@@ -409,8 +409,28 @@ class Store {
       // v2.1.15 — doctor-join: the doctor's specialty (e.g. "طب عام").
       // A professional, public-facing attribute like the role itself;
       // the admin sees it in the applications queue, and patients will
-      // see it on doctor listings. Null for non-doctors.
-      specialty: (p.cv && p.cv.specialty) || null,
+      // see it on doctor listings. Null for non-doctors. v2.1.16
+      // (audit A10, step 6): the specialty is mandatory for doctors,
+      // must come from catalog.DOCTOR_SPECIALTIES, and is confirmed by
+      // the admin at verification time; it is stored on the record
+      // (p.specialty) as well as the CV, and the record wins here.
+      specialty: p.specialty || (p.cv && p.cv.specialty) || null,
+      // v2.1.16 (audit B15, step 6): the interview is UNPROCTORED —
+      // always false; surfaced so the admin never mistakes the
+      // multiple-choice pass for a proctored exam.
+      interviewProctored: p.interviewProctored === true,
+      // v2.1.16 (audit A10/B15, step 6): licence / identity document
+      // verification state — set ONLY by the admin document-verify
+      // endpoint after reading the uploaded file. licenceVerifiedBy is
+      // always 'admin-document-review' (a human admin reading the
+      // document); there is NO registry lookup behind these flags.
+      identityVerified: p.identityVerified === true,
+      licenseDocumentVerified: p.licenseDocumentVerified === true,
+      licenseVerifiedBy: p.licenseVerifiedBy || null,
+      licenseVerifiedAt: p.licenseVerifiedAt || null,
+      licenseDocumentId: p.licenseDocumentId || null,
+      licenseVerifiedProfession: p.licenseVerifiedProfession || null,
+      pendingRoleChange: p.pendingRoleChange || null,
       tier: p.tier, status: p.status, nationalIdLast4: p.nationalIdLast4,
       city: p.city || 'el-quseir', // v2.1.14 (item 11) — provider's city; lists filter by it
       licenseLast4: p.licenseLast4, certificates: p.certificates || [],
@@ -432,8 +452,11 @@ class Store {
       claimedLanguages: p.claimedLanguages || [],
       // Uploaded documents: metadata only in the public view (name /
       // kind / size — never the file content; the admin reads content
-      // via GET /api/admin/providers/:id/documents/:docId).
-      documents: (p.documents || []).map((d) => ({ id: d.id, kind: d.kind, name: d.name, size: d.size, mime: d.mime, uploadedAt: d.uploadedAt })),
+      // via GET /api/admin/providers/:id/documents/:docId). v2.1.16
+      // (audit A10, step 6): the admin-verified flag rides along so
+      // the admin UI can show which licence / identity document was
+      // actually reviewed.
+      documents: (p.documents || []).map((d) => ({ id: d.id, kind: d.kind, name: d.name, size: d.size, mime: d.mime, uploadedAt: d.uploadedAt, verified: d.verified === true })),
     };
     if (opts.admin || opts.self) out.cvEvaluation = p.cvEvaluation || null;
     if (opts.points) out.points = opts.points;
@@ -447,7 +470,7 @@ class Store {
       out.atsGates = p.atsGates || null;
       out.lastReevaluatedAt = p.lastReevaluatedAt || null;
       const bag = (this.data.bags || []).find((b) => b.providerId === p.id && b.status === 'active') || null;
-      out.bag = bag ? { id: bag.id, priceEgp: bag.priceEgp, paidEgp: bag.paidEgp || 0, remainingEgp: Math.max(0, (bag.priceEgp || 3150) - (bag.paidEgp || 0)), status: bag.status, installments: bag.installments || [], issuedAt: bag.issuedAt } : null;
+      out.bag = bag ? { id: bag.id, priceEgp: bag.priceEgp, paidEgp: bag.paidEgp || 0, remainingEgp: Math.max(0, (bag.priceEgp || 4000) - (bag.paidEgp || 0)), status: bag.status, installments: bag.installments || [], issuedAt: bag.issuedAt } : null;
     }
     if (opts.admin || opts.self) out.phone = p.phone;
     if (opts.admin) out.warnings = p.warnings || [];
@@ -479,9 +502,12 @@ class Store {
   //     distance and acceptedAt. No live GPS in Phase 1: progress is an
   //     estimate (30 km/h average + 5 min prep), capped at 95% until the
   //     provider confirms arrival (provider_confirmed => 100%).
-  //   canCancel / cancelDeadline: 15-minute cancellation window from creation.
+  //   canCancel / cancelDeadline: 15-minute cancellation window from
+  //     ACCEPTANCE (acceptedAt; createdAt is only the fallback for
+  //     records accepted before the B6 rule). A pending (held) booking
+  //     cancels at any time — the window only binds an accepted booking.
   //   complaintDeadline / complaintStatus / settleableAt: 24-hour complaint
-  //     window (see routes.js — two-stage escrow, documented there).
+  //     window (see routes.js — two-stage settlement ledger, documented there).
   publicBooking(b, { includePaymentNumber = false, viewer = null } = {}) {
     if (!b) return null;
     // v2.0.8 — viewer-aware masking (anti-circumvention).
@@ -527,8 +553,11 @@ class Store {
     }
     if (includePaymentNumber) out.paymentNumber = config.paymentNumber;
     const now = Date.now();
-    out.cancelDeadline = b.createdAt
-      ? new Date(new Date(b.createdAt).getTime() + config.cancelWindowMs).toISOString()
+    // v2.1.16 (audit B6, step 7) — the 15-minute window runs from
+    // acceptance, matching terms §6 and the cancel endpoint.
+    const acceptMs = new Date(b.acceptedAt || b.createdAt || 0).getTime();
+    out.cancelDeadline = Number.isFinite(acceptMs) && acceptMs > 0
+      ? new Date(acceptMs + config.cancelWindowMs).toISOString()
       : null;
     // v2.1.13 (B4): a PENDING booking (held, not yet accepted) can be
     // cancelled by the patient at any time — the 15-minute window only

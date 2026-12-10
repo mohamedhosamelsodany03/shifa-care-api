@@ -9,7 +9,7 @@ const { spawn } = require('child_process');
 
 // v2.1.1: correct answers come from the server catalog (the test knows
 // the bank, not the API — the API never leaks 'correct' or red flags).
-const { MCQ, ENGLISH_CHECK, LANGUAGE_TESTS, LANGUAGE_TEST_TOPICS, INTERVIEW_ROLE_QUESTIONS, priceForPhase } = require('../src/catalog');
+const { MCQ, ENGLISH_CHECK, LANGUAGE_TESTS, LANGUAGE_TEST_TOPICS, INTERVIEW_ROLE_QUESTIONS, priceForPhase, BAG_PRICE_EGP, BAG_WEEKLY_INSTALLMENT_EGP, BAG_FINAL_WEEK_EGP, BAG_INSTALLMENT_WEEKS } = require('../src/catalog');
 const { isoWeekKey } = require('../src/points'); // §39: move a settlement to last week
 const LANG_CORRECT = {}; for (const [lang, qs] of Object.entries(LANGUAGE_TESTS)) for (const q of qs) LANG_CORRECT[`${lang}:${q.id}`] = q.correct;
 
@@ -45,7 +45,7 @@ async function req(method, p, { token, body, admin, origin, monitorToken, xff } 
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // v2.0.8 — registration + every booking creation must accept the current
-// Terms & Conditions (acceptedTerms=true, termsVersion='1.0').
+// Terms & Conditions (acceptedTerms=true, termsVersion='1.1').
 const TERMS = { acceptedTerms: true, termsVersion: '1.1' };
 
 async function main() {
@@ -108,10 +108,22 @@ async function main() {
       const tok = v.json?.accessToken;
       await req('POST', '/api/me/terms', { xff: extra.xff, token: tok, body: { acceptedTerms: true, termsVersion: '1.1' } });
       const nationalId = `303041901${phone.slice(-4)}1`;
+      // v2.1.16 (§49) — certificates are genuinely UPLOADED documents
+      // now: upload one first (patient token, kind 'certificate') and
+      // submit its document id. An explicitly empty certificates list
+      // means "expect the ATS gate to fail" — upload nothing then.
+      let certDocIds = [];
+      const wantCerts = extra.certificates || [{ name: 'BLS' }];
+      if (wantCerts.length) {
+        const certName = typeof wantCerts[0] === 'string' ? wantCerts[0] : (wantCerts[0]?.name || 'BLS');
+        const up = await req('POST', '/api/me/documents', { xff: extra.xff, token: tok, body: { kind: 'certificate', name: certName, data: DOC_PDF } });
+        if (up.json?.document?.id) certDocIds = [up.json.document.id];
+      }
       const reg = await req('POST', '/api/providers/register', { token: tok, body: { ...TERMS,
         name: `Test ${role}`, providerType: role, role, nationalId, licenseNo: `LIC-${phone.slice(-4)}`,
         qualification: extra.qualification || 'دبلوم فني تمريض',
         certificates: extra.certificates || [{ name: 'BLS' }],
+        certificateDocumentIds: certDocIds,
         city: extra.city || 'el-quseir', // v2.1.14 (§39): city under test (default Quseir)
       } });
       const login = await req('POST', '/api/auth/login-phone', { xff: extra.xff, body: { phone, role: 'provider' } });
@@ -119,7 +131,7 @@ async function main() {
       // IP limiter, so a late registration's re-login can 429 — fall
       // back to the registration response for the id (the OTP token
       // still works for the admin-side checks that only need the id).
-      return { token: login.json?.accessToken || tok, providerId: login.json?.providerId || reg.json?.id, reg, regStatus: reg.status };
+      return { token: reg.json?.tokens?.accessToken || login.json?.accessToken || tok, providerId: login.json?.providerId || reg.json?.id, reg, regStatus: reg.status, phone };
     }
     // Answer an interview attempt in a given mode.
     // v2.1.13 (H15): answers are POSITIONS (0-3) into the published
@@ -195,6 +207,38 @@ async function main() {
     const DOC_PDF = 'data:application/pdf;base64,' + Buffer.from('%PDF-fake').toString('base64');
     const DOC_TEXT = 'data:text/plain;base64,' + Buffer.from('not-allowed').toString('base64');
 
+    // v2.1.16 (audit A10/B13/B15, step 6) — activation now requires an
+    // admin-verified licence document (kind 'licence') AND an
+    // admin-verified identity document (kind 'id'). These helpers
+    // upload both as the provider and verify both as the admin, then
+    // call the verify endpoint. If the provider token cannot upload
+    // (a patient-role fallback token), they re-login as provider once
+    // and retry.
+    async function verifyProviderDocs(providerToken, providerId, phone, profession) {
+      let tok = providerToken;
+      const xff = phone ? `10.99.${Number(phone.slice(-4, -2))}.${Number(phone.slice(-2))}` : undefined;
+      const upload = async (kind, name) => req('POST', '/api/me/documents', { xff, token: tok, body: { kind, name, data: DOC_PDF } });
+      let lic = await upload('licence', 'licence.pdf');
+      if ((lic.status === 401 || lic.status === 403) && phone) {
+        const lg = await req('POST', '/api/auth/login-phone', { xff, body: { phone, role: 'provider' } });
+        if (lg.json?.accessToken) { tok = lg.json.accessToken; lic = await upload('licence', 'licence.pdf'); }
+      }
+      if (lic.status !== 201) return { ok: false, step: 'upload-licence', res: lic };
+      const idd = await upload('id', 'national-id.pdf');
+      if (idd.status !== 201) return { ok: false, step: 'upload-id', res: idd };
+      const vl = await req('POST', `/api/admin/providers/${providerId}/documents/${lic.json?.document?.id}/verify`, { token: adminToken, body: { verified: true, ...(profession ? { profession } : {}) } });
+      if (vl.status !== 200) return { ok: false, step: 'verify-licence', res: vl };
+      const vi = await req('POST', `/api/admin/providers/${providerId}/documents/${idd.json?.document?.id}/verify`, { token: adminToken, body: { verified: true } });
+      if (vi.status !== 200) return { ok: false, step: 'verify-id', res: vi };
+      return { ok: true, licenceDocId: lic.json?.document?.id, idDocId: idd.json?.document?.id };
+    }
+    async function verifyProvider(providerToken, providerId, phone, role, profession) {
+      const docs = await verifyProviderDocs(providerToken, providerId, phone, profession || role);
+      if (!docs.ok) return { docs, ver: null };
+      const ver = await req('POST', `/api/admin/providers/${providerId}/verify`, { token: adminToken, body: { role } });
+      return { docs, ver };
+    }
+
     // --- 1. bootstrap is public, minimal -------------------------------
     console.log('\n[bootstrap]');
     let r = await req('GET', '/api/bootstrap');
@@ -232,6 +276,46 @@ async function main() {
     r = await req('POST', '/api/auth/refresh', { body: { refreshToken } });
     check('refresh token rotates to new access token', r.status === 200 && !!r.json?.accessToken, JSON.stringify(r.json));
     const patientToken2 = r.json?.accessToken;
+
+    // --- v2.1.16 (audit A2/B1/B2, step 3) — high-risk helpers ------------
+    // A patient uploads their doctor-order document (kind doctor_order)
+    // and the upload returns its id; the id + date + licence + consent
+    // fields travel together on every high-risk booking path.
+    const ORDER_DOC_JPEG = 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////2wBDAf//////////////////////////////////////////////////////////////////////////////////////wAARCAABAAEDASIAAhEBAxEB/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/xAAUAQEAAAAAAAAAAAAAAAAAAAAA/8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAwDAQACEQMRAD8AvwH/2Q==';
+    const orderDocIds = {};
+    async function orderDocIdFor(token) {
+      if (orderDocIds[token]) return orderDocIds[token];
+      const rr = await req('POST', '/api/me/documents', { token, body: { kind: 'doctor_order', name: 'doctor-order.jpg', data: ORDER_DOC_JPEG } });
+      if (rr.status !== 201 || !rr.json?.document?.id) throw new Error('order-doc upload failed in test setup: ' + JSON.stringify(rr.json));
+      orderDocIds[token] = rr.json.document.id;
+      return orderDocIds[token];
+    }
+    let consentRisksCache = null;
+    async function consentFieldsFor(code) {
+      if (!consentRisksCache) {
+        const rr = await req('GET', '/api/bootstrap');
+        consentRisksCache = rr.json?.highRiskConsent || null;
+        if (!consentRisksCache) throw new Error('bootstrap highRiskConsent missing in test setup');
+      }
+      const r = consentRisksCache.risks[code];
+      if (!r) throw new Error('no risk text for ' + code + ' in bootstrap');
+      return { consentGiven: true, consentTextVersion: consentRisksCache.textVersion, consentTextHash: r.hash, consentRisksShown: code };
+    }
+    async function highRiskExtras(token, code) {
+      const docId = await orderDocIdFor(token);
+      return { doctorOrderDocumentId: docId, doctorOrderDate: '2026-12-01', doctorOrderDoctorLicense: 'LIC-DR-12345', ...(await consentFieldsFor(code)) };
+    }
+    // One wound photo per provider token, reused across completions
+    // (the server only checks existence + kind + owner; uploads are
+    // rate-limited to 20/IP per run and §22c already uses 13).
+    const woundPhotoIds = {};
+    async function woundPhotoIdFor(token) {
+      if (woundPhotoIds[token]) return woundPhotoIds[token];
+      const rr = await req('POST', '/api/me/documents', { token, body: { kind: 'wound_photo', name: 'wound.jpg', data: ORDER_DOC_JPEG } });
+      if (rr.status !== 201 || !rr.json?.document?.id) throw new Error('wound-photo upload failed in test setup: ' + JSON.stringify(rr.json));
+      woundPhotoIds[token] = rr.json.document.id;
+      return woundPhotoIds[token];
+    }
 
     // --- 3b. phone-only login fallback (owner-authorized 24 Nov 2026:
     // Meta WhatsApp OTP blocked) --------------------------------------
@@ -344,10 +428,14 @@ async function main() {
     r = await req('POST', '/api/otp/verify', { body: { phone: '01000000002', code: '123456' } });
     const provToken = r.json?.accessToken;
     const passed = await answerInterview(provToken, 'all-correct');
-    check('all-correct interview -> passed 36/36, medical 8 ethics 7 safety 6', passed.submit?.status === 200 && passed.submit?.json?.status === 'passed' && passed.submit?.json?.total === 36 && passed.submit?.json?.scores?.medical === 8 && passed.submit?.json?.scores?.ethics === 7 && passed.submit?.json?.scores?.safety === 6, JSON.stringify(passed.submit?.json));
+    check('all-correct interview -> passed 36/36, medical 8 ethics 7 safety 6, unproctored', passed.submit?.status === 200 && passed.submit?.json?.status === 'passed' && passed.submit?.json?.total === 36 && passed.submit?.json?.scores?.medical === 8 && passed.submit?.json?.scores?.ethics === 7 && passed.submit?.json?.scores?.safety === 6 && passed.submit?.json?.interviewProctored === false, JSON.stringify(passed.submit?.json));
     check('english 3/3 basic-ok', passed.submit?.json?.english?.correct === 3 && passed.submit?.json?.english?.level === 'basic-ok');
     r = await req('GET', '/api/providers/me', { token: provToken });
-    check('interview points 20 on the provider record (36/36)', r.json?.points?.interview === 20 && r.json?.interviewStatus === 'passed', JSON.stringify(r.json?.points));
+    check('interview points HELD at 0 before identity verification (B15)', r.json?.points?.interview === 0 && r.json?.points?.interviewHeld === true && r.json?.interviewStatus === 'passed', JSON.stringify(r.json?.points));
+    const demoDocs = await verifyProviderDocs(provToken, 'prov_demo_pro', '01000000002', 'nurse');
+    check('demo provider licence + identity documents uploaded and admin-verified', demoDocs.ok === true, JSON.stringify(demoDocs));
+    r = await req('GET', '/api/providers/me', { token: provToken });
+    check('interview points 20 on the provider record after identity verification (36/36)', r.json?.points?.interview === 20 && r.json?.interviewStatus === 'passed', JSON.stringify(r.json?.points));
     r = await req('POST', '/api/admin/providers/prov_demo_pro/verify', { token: adminToken, body: { role: 'nurse' } });
     check('admin verifies demo provider 2 (role nurse) -> verified', r.status === 200 && r.json?.status === 'verified' && r.json?.role === 'nurse', JSON.stringify(r.json));
     r = await req('POST', '/api/admin/providers/prov_demo_pro/tier', { token: adminToken, body: { tier: 'Starter' } });
@@ -362,6 +450,10 @@ async function main() {
     check('manual-review provider registered', manualProv.regStatus === 201, JSON.stringify(manualProv.reg));
     const manual = await answerInterview(manualProv.token, 'manual-review');
     check('21/36 -> manual-review', manual.submit?.status === 200 && manual.submit?.json?.status === 'manual-review' && manual.submit?.json?.total === 21, JSON.stringify(manual.submit?.json));
+    // v2.1.16 (audit B15, step 6): interview points count only after
+    // the identity document is admin-verified — verify it first.
+    const manualDocs = await verifyProviderDocs(manualProv.token, manualProv.providerId, '01015151515', 'nurse');
+    check('manual-review provider licence + identity documents verified', manualDocs.ok === true, JSON.stringify(manualDocs));
     r = await req('POST', `/api/admin/providers/${manualProv.providerId}/interview`, { token: adminToken, body: { decision: 'pass' } });
     check('admin passes manual-review interview -> passed, points 10', r.status === 200 && r.json?.interviewStatus === 'passed' && r.json?.points?.interview === 10, JSON.stringify(r.json));
     // Red flag: correct everywhere except the red-flag options
@@ -413,7 +505,10 @@ async function main() {
     check('incomplete vitals -> 400', r.status === 400, JSON.stringify(r.json));
     r = await req('POST', `/api/bookings/${bkId}/vitals`, { token: provToken, body: { bpSystolic: 120, bpDiastolic: 80, pulse: 78, glucose: 110, oxygen: 98, temp: 36.6 } });
     check('full vitals recorded', r.status === 200 && !!r.json?.vitals, JSON.stringify(r.json));
-    r = await req('POST', `/api/bookings/${bkId}/complete-provider`, { token: provToken });
+    // v2.1.16 (audit B2, step 3): a dressing is wound-related, so
+    // completion needs a wound photo uploaded by the provider.
+    const bkPhoto = await woundPhotoIdFor(provToken);
+    r = await req('POST', `/api/bookings/${bkId}/complete-provider`, { token: provToken, body: { woundPhotoDocumentId: bkPhoto } });
     check('provider confirms -> provider_confirmed', r.status === 200 && r.json?.status === 'provider_confirmed', JSON.stringify(r.json));
     r = await req('POST', `/api/bookings/${bkId}/review`, { token: patientToken2, body: { rating: 5, comment: 'Great' } });
     check('review before patient confirm -> 409', r.status === 409, JSON.stringify(r.json));
@@ -463,9 +558,9 @@ async function main() {
     check('30 hotels listed', r.status === 200 && r.json?.count === 30, `count=${r.json?.count}`);
     const mov = r.json?.hotels?.find((h) => h.name_en.includes('Mövenpick'));
     const swiss = r.json?.hotels?.find((h) => h.name_en.includes('Swissôtel'));
-    check('Mövenpick contracted', mov?.contract_status === 'contracted' && mov?.distance_km === 6);
-    check('Swissôtel contracted (ex Radisson)', swiss?.contract_status === 'contracted');
-    check('other hotels listed, not contracted', r.json.hotels.filter((h) => h.contract_status === 'contracted').length === 2);
+    check('Mövenpick listed, not yet contracted (audit A13)', mov?.contract_status === 'listed' && mov?.distance_km === 6);
+    check('Swissôtel listed, not yet contracted (ex Radisson, audit A13)', swiss?.contract_status === 'listed');
+    check('no hotel is marked contracted', r.json.hotels.filter((h) => h.contract_status === 'contracted').length === 0);
     r = await req('GET', '/api/hotels/h10', { token: patientToken2 });
     check('hotel by id h10 = Mövenpick', r.status === 200 && r.json?.name_en.includes('Mövenpick'));
 
@@ -478,8 +573,10 @@ async function main() {
     check('tourist doctor booking $55 at Mövenpick (6km, no fee)', r.status === 201 && r.json?.amountForeign === 55 && r.json?.currency === 'USD', JSON.stringify(r.json));
     const tbId = r.json?.id;
     r = await req('GET', `/api/bookings/${tbId}/insurance-report?lang=de`, { token: patientToken2 });
-    check('insurance report DE has stamp + invoice', r.status === 200 && !!r.json?.stamp && !!r.json?.invoice && r.json?.language === 'de', JSON.stringify(r.json)?.slice(0, 300));
-    check('insurance report says no direct billing', JSON.stringify(r.json).indexOf('No direct billing') !== -1 || JSON.stringify(r.json).indexOf('Keine Direktabrechnung') !== -1);
+    // v2.1.16 (audit A9, step 5) — the report is an app-generated visit
+    // summary: no stamp, no diagnosis field, no "signature on file".
+    check('insurance report DE is a visit summary (no stamp/diagnosis/signature)', r.status === 200 && r.json?.reportType === 'visit_summary' && !r.json?.stamp && !('diagnosis' in (r.json || {})) && !('licenseVerified' in (r.json?.provider || {})) && r.json?.signature === null && !!r.json?.invoice && r.json?.language === 'de', JSON.stringify(r.json)?.slice(0, 300));
+    check('insurance report states no diagnosis + no direct billing', String(r.json?.diagnosisNote || '').indexOf('Keine Diagnose') !== -1 && (JSON.stringify(r.json).indexOf('No direct billing') !== -1 || JSON.stringify(r.json).indexOf('Keine Direktabrechnung') !== -1));
 
     // --- 11. NPWT + post-op ---------------------------------------------
     console.log('\n[npwt + postop]');
@@ -489,9 +586,10 @@ async function main() {
     r = await req('POST', '/api/postop', { token: patientToken2, body: { ...TERMS,
       patientName: 'Test Patient', surgeryType: 'Appendectomy', paymentMethod: 'instapay',
       distanceKm: 3, respectCharterAccepted: true,
+      triage: { dangerSigns: [] }, ...(await highRiskExtras(patientToken2, 'postop')), // v2.1.16 (A4 + A2/B1, step 3): post-op is high-risk — triage + consent against the risk text + uploaded surgeon order doc
       receiptImage: RECEIPT_JPEG, // v2.1.6 (C6): online payment requires a receipt at creation
     } });
-    check('post-op booking 800 (v2.1.14 launch price)', r.status === 201 && r.json?.amountEgp === 800 && r.json?.kind === 'postop', JSON.stringify(r.json));
+    check('post-op booking 800 (v2.1.14 launch price) + high-risk (v2.1.16 A4)', r.status === 201 && r.json?.amountEgp === 800 && r.json?.kind === 'postop' && r.json?.riskLevel === 'high' && r.json?.doctorOrderDocumentId === orderDocIds[patientToken2] && r.json?.consent?.given === true && r.json?.consent?.textVersion === '1.1' && r.json?.consent?.textHash, JSON.stringify(r.json));
 
     // --- 12. provider registration hashing -------------------------------
     console.log('\n[provider register]');
@@ -502,10 +600,12 @@ async function main() {
     const newToken = nl.json?.accessToken;
     // v2.1.13 (M19): the server terms record must exist before registering.
     await req('POST', '/api/me/terms', { token: newToken, body: { acceptedTerms: true, termsVersion: '1.1' } });
+    // v2.1.16 (§49): upload the certificate first, submit its document id.
+    const newCertUp = await req('POST', '/api/me/documents', { token: newToken, body: { kind: 'certificate', name: 'BLS', data: DOC_PDF } });
     r = await req('POST', '/api/providers/register', { token: newToken, body: { ...TERMS,
       name: 'New Nurse', role: 'nurse', nationalId: '30304190155551', licenseNo: 'LIC-98765',
       qualification: 'دبلوم فني تمريض',
-      certificates: ['BLS'], extraLanguages: [{ language: 'de', certified: true }],
+      certificates: ['BLS'], certificateDocumentIds: [newCertUp.json?.document?.id], extraLanguages: [{ language: 'de', certified: true }],
     } });
     check('provider registered, nationalId/license never returned full', r.status === 201 && r.json?.nationalIdLast4 === '5551' && !JSON.stringify(r.json).includes('30304190155551') && !JSON.stringify(r.json).includes('LIC-98765'), JSON.stringify(r.json));
     check('new provider starts Starter', r.json?.tier === 'Starter');
@@ -951,7 +1051,7 @@ async function main() {
     // only in v2.1.3). The residence ladder and elderly floors are untouched.
     check('elderly shift mobile 850 / bedridden 850 (v2.1.14 launch)', svc('elderly_shift_mobile')?.price_egp === 850 && svc('elderly_shift_mobile')?.riskLevel === 'standard' && svc('elderly_shift_bedridden')?.price_egp === 850 && svc('elderly_shift_bedridden')?.riskLevel === 'standard');
     check('12h shift 850 / 24h shift 1150 (v2.1.14 launch)', svc('shift12')?.price_egp === 850 && svc('shift24')?.price_egp === 1150);
-    check('bootstrap highRiskServices has 10 incl npwt + cvp + iron (cannula_iv removed, v2.1.13)', Array.isArray(r.json?.highRiskServices) && r.json.highRiskServices.length === 10 && r.json.highRiskServices.includes('npwt') && !r.json.highRiskServices.includes('cannula_iv') && r.json.highRiskServices.includes('cvp_dressing') && r.json.highRiskServices.includes('iron_infusion'), JSON.stringify(r.json?.highRiskServices));
+    check('bootstrap highRiskServices has 11 incl npwt + cvp + iron + tourist_iv (v2.1.16 A12)', Array.isArray(r.json?.highRiskServices) && r.json.highRiskServices.length === 11 && r.json.highRiskServices.includes('npwt') && !r.json.highRiskServices.includes('cannula_iv') && r.json.highRiskServices.includes('cvp_dressing') && r.json.highRiskServices.includes('iron_infusion') && r.json.highRiskServices.includes('tourist_iv'), JSON.stringify(r.json?.highRiskServices));
     check('bootstrap highRiskChecklist has 4 items', Array.isArray(r.json?.highRiskChecklist) && r.json.highRiskChecklist.length === 4 && r.json.highRiskChecklist.includes('sterileTechnique'), JSON.stringify(r.json?.highRiskChecklist));
     check('bootstrap otp/push/persistence flags (all off in test)', r.json?.otp?.smsConfigured === false && r.json?.otp?.whatsappConfigured === false && r.json?.push?.fcmConfigured === false && r.json?.persistence === 'file', JSON.stringify({ otp: r.json?.otp, push: r.json?.push, persistence: r.json?.persistence }));
     // --- 18b. doctor-order gate + high-risk accept + checklist --------
@@ -967,8 +1067,8 @@ async function main() {
     const bkSuture = r.json?.id;
     r = await bookSvc('catheter_insert');
     check('catheter insertion without doctor order -> 400', r.status === 400, JSON.stringify(r.json));
-    r = await bookSvc('catheter_insert', { doctorOrder: order, consentGiven: true });
-    check('catheter insertion with order + consent -> 201, 750 EGP', r.status === 201 && r.json?.amountEgp === 750, JSON.stringify(r.json));
+    r = await bookSvc('catheter_insert', { ...(await highRiskExtras(patientToken2, 'catheter_insert')) });
+    check('catheter insertion with order + consent -> 201, 750 EGP', r.status === 201 && r.json?.amountEgp === 750 && r.json?.doctorOrderDocumentId === orderDocIds[patientToken2] && r.json?.consent?.textVersion === '1.1' && r.json?.consent?.textHash && r.json?.consent?.risksShown === 'catheter_insert', JSON.stringify(r.json));
     const bkCath = r.json?.id;
     // Register a nursing ASSISTANT, pass the interview, then prove the
     // high-risk gates: radar hides it, accept refuses it (role gate fires
@@ -982,9 +1082,11 @@ async function main() {
     const asstToken = al.json?.accessToken;
     // v2.1.13 (M19): the server terms record must exist before registering.
     await req('POST', '/api/me/terms', { token: asstToken, body: { acceptedTerms: true, termsVersion: '1.1' } });
+    // v2.1.16 (§49): upload the certificate first, submit its document id.
+    const asstCertUp = await req('POST', '/api/me/documents', { token: asstToken, body: { kind: 'certificate', name: 'BLS', data: DOC_PDF } });
     r = await req('POST', '/api/providers/register', { token: asstToken, body: { ...TERMS,
       name: 'Test Assistant', role: 'assistant', nationalId: '30304190144441', licenseNo: 'LIC-ASST1',
-      qualification: 'مساعد تمريض', certificates: [{ name: 'BLS' }],
+      qualification: 'مساعد تمريض', certificates: [{ name: 'BLS' }], certificateDocumentIds: [asstCertUp.json?.document?.id],
     } });
     check('assistant registered', r.status === 201 && r.json?.role === 'assistant', JSON.stringify(r.json));
     const asstProviderId = r.json?.id;
@@ -995,8 +1097,9 @@ async function main() {
     const asstProvToken = r.json?.accessToken;
     const asstInterview = await answerInterview(asstProvToken, 'all-correct');
     check('assistant passes interview 36/36', asstInterview.submit?.status === 200 && asstInterview.submit?.json?.status === 'passed' && asstInterview.submit?.json?.total === 36, JSON.stringify(asstInterview.submit?.json));
-    r = await req('POST', `/api/admin/providers/${asstProviderId}/verify`, { token: adminToken, body: { role: 'assistant' } });
-    check('admin verifies assistant -> verified', r.status === 200 && r.json?.status === 'verified', JSON.stringify(r.json));
+    const verAsst = await verifyProvider(asstProvToken, asstProviderId, '01044444444', 'assistant');
+    r = verAsst.ver;
+    check('admin verifies assistant -> verified', verAsst.docs.ok === true && r?.status === 200 && r.json?.status === 'verified', JSON.stringify(r.json));
     // v2.1.1 Elite early access: the assistant must be Elite to see the
     // fresh standard booking on the radar at all.
     r = await req('POST', `/api/admin/providers/${asstProviderId}/tier`, { token: adminToken, body: { tier: 'Elite' } });
@@ -1028,8 +1131,8 @@ async function main() {
     check('catheter vitals recorded', r.status === 200, JSON.stringify(r.json));
     r = await req('POST', `/api/bookings/${bkCath}/complete-provider`, { token: provToken });
     check('high-risk complete without checklist -> 409', r.status === 409, JSON.stringify(r.json));
-    r = await req('POST', `/api/bookings/${bkCath}/complete-provider`, { token: provToken, body: { safetyChecklist: { orderSeen: true, sterileTechnique: true, identityConfirmed: true, complicationCheck: true } } });
-    check('high-risk complete with full checklist -> 200 + points payload', r.status === 200 && r.json?.status === 'provider_confirmed' && r.json?.points && typeof r.json.points.earned === 'number' && typeof r.json.points.total === 'number', JSON.stringify(r.json)?.slice(0, 300));
+    r = await req('POST', `/api/bookings/${bkCath}/complete-provider`, { token: provToken, body: { safetyChecklist: { orderSeen: true, sterileTechnique: true, identityConfirmed: true, complicationCheck: true }, doctorOrderSeen: true, doctorOrderDocumentId: orderDocIds[patientToken2] } });
+    check('high-risk complete with full checklist + order doc -> 200 + points payload', r.status === 200 && r.json?.status === 'provider_confirmed' && r.json?.points && typeof r.json.points.earned === 'number' && typeof r.json.points.total === 'number', JSON.stringify(r.json)?.slice(0, 300));
     // --- 18c. NPWT booking endpoint ------------------------------------
     const npwtBody = { ...TERMS, patientName: 'NPWT Test', paymentMethod: 'cash_receipt',
       days: 14, kitPrice: 300, distanceKm: 2, respectCharterAccepted: true, triage: { dangerSigns: [] },
@@ -1038,15 +1141,18 @@ async function main() {
     check('NPWT booking without order/checklist -> 400', r.status === 400, JSON.stringify(r.json));
     r = await req('POST', '/api/npwt/bookings', { token: patientToken2, body: { ...npwtBody, doctorOrder: order } });
     check('NPWT booking without checklist -> 400', r.status === 400, JSON.stringify(r.json));
-    r = await req('POST', '/api/npwt/bookings', { token: patientToken2, body: { ...npwtBody, doctorOrder: order,
-      safetyChecklist: { foamCountConfirmed: true, bleedingChecked: true, canisterChecked: true, woundPhotoConfirmed: true } } });
-    check('NPWT booking complete -> 201, 5750 EGP, kind npwt', r.status === 201 && r.json?.amountEgp === 5750 && r.json?.kind === 'npwt' && r.json?.serviceCode === 'npwt', JSON.stringify(r.json));
+    r = await req('POST', '/api/npwt/bookings', { token: patientToken2, body: { ...npwtBody, ...(await highRiskExtras(patientToken2, 'npwt')),
+      safetyChecklist: { foamCountConfirmed: true, bleedingChecked: true, canisterChecked: true } } });
+    check('NPWT booking complete -> 201, 5750 EGP, kind npwt', r.status === 201 && r.json?.amountEgp === 5750 && r.json?.kind === 'npwt' && r.json?.serviceCode === 'npwt' && r.json?.doctorOrderDocumentId === orderDocIds[patientToken2] && !('woundPhotoConfirmed' in (r.json?.npwt?.safetyChecklist || {})), JSON.stringify(r.json));
     const bkNpwt = r.json?.id;
     r = await req('POST', `/api/bookings/${bkNpwt}/accept`, { token: provToken });
     check('verified nurse accepts NPWT -> 200', r.status === 200 && r.json?.status === 'accepted', JSON.stringify(r.json));
     await req('POST', `/api/bookings/${bkNpwt}/vitals`, { token: provToken, body: vitalsBody });
-    r = await req('POST', `/api/bookings/${bkNpwt}/complete-provider`, { token: provToken, body: { safetyChecklist: { orderSeen: true, sterileTechnique: true, identityConfirmed: true, complicationCheck: true } } });
-    check('NPWT complete with checklist -> 200', r.status === 200 && r.json?.status === 'provider_confirmed', JSON.stringify(r.json));
+    r = await req('POST', `/api/bookings/${bkNpwt}/complete-provider`, { token: provToken, body: { safetyChecklist: { orderSeen: true, sterileTechnique: true, identityConfirmed: true, complicationCheck: true }, doctorOrderSeen: true, doctorOrderDocumentId: orderDocIds[patientToken2] } });
+    check('NPWT complete without wound photo -> 409', r.status === 409, JSON.stringify(r.json));
+    const npwtPhotoId = await woundPhotoIdFor(provToken);
+    r = await req('POST', `/api/bookings/${bkNpwt}/complete-provider`, { token: provToken, body: { safetyChecklist: { orderSeen: true, sterileTechnique: true, identityConfirmed: true, complicationCheck: true }, doctorOrderSeen: true, doctorOrderDocumentId: orderDocIds[patientToken2], woundPhotoDocumentId: npwtPhotoId } });
+    check('NPWT complete with checklist + order doc + wound photo -> 200', r.status === 200 && r.json?.status === 'provider_confirmed' && r.json?.woundPhotoDocumentId === npwtPhotoId, JSON.stringify(r.json));
     // --- 18d. doctors directory + referral ------------------------------
     r = await req('GET', '/api/admin/doctors', { token: adminToken });
     check('doctors directory starts EMPTY (no fake doctors)', r.status === 200 && r.json?.count === 0 && Array.isArray(r.json?.doctors), JSON.stringify(r.json));
@@ -1136,7 +1242,9 @@ async function main() {
     r = await bookStd('enema');
     check('new service enema -> 201, 500 EGP', r.status === 201 && r.json?.amountEgp === 500, JSON.stringify(r.json)?.slice(0, 200));
     r = await bookStd('allergy_test');
-    check('new service allergy_test -> 201, 450 EGP', r.status === 201 && r.json?.amountEgp === 450, JSON.stringify(r.json)?.slice(0, 200));
+    check('allergy_test without doctor order -> 400 (v2.1.16 B4: high-risk)', r.status === 400, JSON.stringify(r.json)?.slice(0, 200));
+    r = await bookStd('allergy_test', { ...(await highRiskExtras(patientToken2, 'allergy_test')) });
+    check('allergy_test with order + consent -> 201, 450 EGP', r.status === 201 && r.json?.amountEgp === 450 && r.json?.doctorOrderDocumentId === orderDocIds[patientToken2], JSON.stringify(r.json)?.slice(0, 200));
     r = await bookStd('condom_catheter');
     check('new service condom_catheter -> 201, 500 EGP', r.status === 201 && r.json?.amountEgp === 500, JSON.stringify(r.json)?.slice(0, 200));
     r = await bookStd('culture_sample');
@@ -1145,8 +1253,8 @@ async function main() {
     check('new service urine_catheter_sample -> 201, 500 EGP', r.status === 201 && r.json?.amountEgp === 500, JSON.stringify(r.json)?.slice(0, 200));
     r = await bookStd('iron_infusion');
     check('iron_infusion without doctor order -> 400', r.status === 400, JSON.stringify(r.json)?.slice(0, 200));
-    r = await bookStd('iron_infusion', { doctorOrder: order, consentGiven: true });
-    check('iron_infusion with order + consent -> 201, 500 EGP', r.status === 201 && r.json?.amountEgp === 500, JSON.stringify(r.json)?.slice(0, 200));
+    r = await bookStd('iron_infusion', { ...(await highRiskExtras(patientToken2, 'iron_infusion')) });
+    check('iron_infusion with order + consent -> 201, 500 EGP', r.status === 201 && r.json?.amountEgp === 500 && r.json?.doctorOrderDocumentId === orderDocIds[patientToken2], JSON.stringify(r.json)?.slice(0, 200));
     // 21b. triage level emergency rejects even with empty dangerSigns.
     r = await bookStd('standard', { triage: { level: 'emergency', dangerSigns: [] } });
     check('triage level emergency -> 422 emergency_triage', r.status === 422 && r.json?.error === 'emergency_triage', JSON.stringify(r.json)?.slice(0, 200));
@@ -1157,8 +1265,9 @@ async function main() {
     check('physio registration with certificate -> 201', phys.regStatus === 201, JSON.stringify(phys.reg)?.slice(0, 200));
     const physInterview = await answerInterview(phys.token, 'all-correct');
     check('physio passes interview 36/36', physInterview.submit?.status === 200 && physInterview.submit?.json?.status === 'passed' && physInterview.submit?.json?.total === 36, JSON.stringify(physInterview.submit?.json));
-    r = await req('POST', `/api/admin/providers/${phys.providerId}/verify`, { token: adminToken, body: { role: 'physio' } });
-    check('admin verifies physio', r.status === 200 && r.json?.status === 'verified', JSON.stringify(r.json)?.slice(0, 200));
+    const verPhys = await verifyProvider(phys.token, phys.providerId, '01017171717', 'physio');
+    r = verPhys.ver;
+    check('admin verifies physio', verPhys.docs.ok === true && r?.status === 200 && r.json?.status === 'verified', JSON.stringify(r.json)?.slice(0, 200));
     // Main provider Elite first, so radar exclusion below is the physio
     // gate only (not the Elite early-access gate).
     r = await req('POST', '/api/admin/providers/prov_demo_pro/tier', { token: adminToken, body: { tier: 'Elite' } });
@@ -1189,8 +1298,9 @@ async function main() {
     r = await req('POST', '/api/tourist-bookings', { token: patientToken2, body: { ...TERMS,
       patientName: 'Tourist Test', serviceCode: 'tourist_iv', language: 'de', currency: 'eur',
       paymentMethod: 'cash_receipt', distanceKm: 2, respectCharterAccepted: true, triage: { dangerSigns: [] },
+      ...(await highRiskExtras(patientToken2, 'tourist_iv')), // v2.1.16 (A12 + A2/B1, step 3): tourist IV is high-risk — uploaded order doc + consent against the risk text
     } });
-    check('tourist booking (de, eur) -> 201, kind tourist', r.status === 201 && r.json?.kind === 'tourist' && r.json?.language === 'de', JSON.stringify(r.json)?.slice(0, 300));
+    check('tourist booking (de, eur) -> 201, kind tourist', r.status === 201 && r.json?.kind === 'tourist' && r.json?.language === 'de' && r.json?.doctorOrderDocumentId === orderDocIds[patientToken2], JSON.stringify(r.json)?.slice(0, 300));
     const bkTourist = r.json?.id;
     const fxEur = r.json?.fxRate;
     r = await req('GET', '/api/providers/radar', { token: provToken });
@@ -1224,7 +1334,9 @@ async function main() {
     check('German-badge provider accepts tourist booking -> 200', r.status === 200 && r.json?.status === 'accepted', JSON.stringify(r.json)?.slice(0, 200));
     r = await req('POST', `/api/bookings/${bkTourist}/vitals`, { token: provToken, body: vitalsBody });
     check('tourist vitals recorded', r.status === 200, JSON.stringify(r.json)?.slice(0, 200));
-    r = await req('POST', `/api/bookings/${bkTourist}/complete-provider`, { token: provToken });
+    // v2.1.16 (A12): tourist_iv is high-risk now, so completion needs
+    // the safety checklist like any high-risk visit.
+    r = await req('POST', `/api/bookings/${bkTourist}/complete-provider`, { token: provToken, body: { safetyChecklist: { orderSeen: true, sterileTechnique: true, identityConfirmed: true, complicationCheck: true }, doctorOrderSeen: true, doctorOrderDocumentId: orderDocIds[patientToken2] } });
     check('tourist complete-provider -> 200 + points payload', r.status === 200 && r.json?.status === 'provider_confirmed' && r.json?.points && typeof r.json.points.earned === 'number', JSON.stringify(r.json)?.slice(0, 300));
     r = await req('POST', `/api/bookings/${bkTourist}/confirm-patient`, { token: patientToken2 });
     check('tourist patient confirm -> 200', r.status === 200, JSON.stringify(r.json)?.slice(0, 200));
@@ -1328,16 +1440,16 @@ async function main() {
     // 21n. explicit written consent for high-risk services (v2.1.1).
     r = await bookStd('catheter_insert', { doctorOrder: order });
     check('high-risk booking WITHOUT consentGiven -> 400 explicit_consent_required', r.status === 400 && r.json?.error === 'explicit_consent_required', JSON.stringify(r.json)?.slice(0, 200));
-    r = await bookStd('catheter_insert', { doctorOrder: order, consentGiven: true });
-    check('high-risk booking WITH consentGiven -> 201, consent stored', r.status === 201 && r.json?.consent?.given === true && r.json?.consent?.version === '1.0' && !!r.json?.consent?.at, JSON.stringify(r.json?.consent));
+    r = await bookStd('catheter_insert', { ...(await highRiskExtras(patientToken2, 'catheter_insert')) });
+    check('high-risk booking WITH consent -> 201, consent stored (v1.1 + hash + risksShown)', r.status === 201 && r.json?.consent?.given === true && r.json?.consent?.textVersion === '1.1' && !!r.json?.consent?.textHash && r.json?.consent?.risksShown === 'catheter_insert' && !!r.json?.consent?.at, JSON.stringify(r.json?.consent));
     r = await bookStd('standard');
     check('standard booking without consent -> 201, no consent object', r.status === 201 && r.json?.consent == null, JSON.stringify(r.json?.consent));
     r = await req('POST', '/api/npwt/bookings', { token: patientToken2, body: { ...npwtBody, consentGiven: false, doctorOrder: order,
       safetyChecklist: { foamCountConfirmed: true, bleedingChecked: true, canisterChecked: true, woundPhotoConfirmed: true } } });
     check('NPWT booking WITHOUT consent -> 400 explicit_consent_required', r.status === 400 && r.json?.error === 'explicit_consent_required', JSON.stringify(r.json)?.slice(0, 200));
-    r = await req('POST', '/api/npwt/bookings', { token: patientToken2, body: { ...npwtBody, doctorOrder: order,
-      safetyChecklist: { foamCountConfirmed: true, bleedingChecked: true, canisterChecked: true, woundPhotoConfirmed: true } } });
-    check('NPWT booking WITH consent -> 201, consent stored', r.status === 201 && r.json?.consent?.given === true && r.json?.consent?.version === '1.0', JSON.stringify(r.json?.consent));
+    r = await req('POST', '/api/npwt/bookings', { token: patientToken2, body: { ...npwtBody, ...(await highRiskExtras(patientToken2, 'npwt')),
+      safetyChecklist: { foamCountConfirmed: true, bleedingChecked: true, canisterChecked: true } } });
+    check('NPWT booking WITH consent -> 201, consent stored (v1.1 + hash)', r.status === 201 && r.json?.consent?.given === true && r.json?.consent?.textVersion === '1.1' && !!r.json?.consent?.textHash && r.json?.consent?.risksShown === 'npwt', JSON.stringify(r.json?.consent));
 
     // 21m. SOS cap: 5/day per booking, 6th -> 429.
     r = await bookStd('standard');
@@ -1397,7 +1509,7 @@ async function main() {
     check('upload CV pdf -> 201 with evaluation breakdown + recommendation', r.status === 201 && !!r.json?.evaluation && typeof r.json.evaluation.total === 'number' && !!r.json.evaluation.breakdown?.licence && !!r.json.evaluation.recommendation, JSON.stringify(r.json?.evaluation)?.slice(0, 300));
     const cvDocId = r.json?.document?.id;
     r = await req('GET', '/api/me/documents', { token: phys.token });
-    check('my documents list -> 1 doc, metadata only (no file content)', r.status === 200 && (r.json?.documents || []).length === 1 && !JSON.stringify(r.json?.documents).includes('data:application'), JSON.stringify(r.json)?.slice(0, 300));
+    check('my documents list -> 4 docs (certificate + licence + id + cv), metadata only (no file content)', r.status === 200 && (r.json?.documents || []).length === 4 && !JSON.stringify(r.json?.documents).includes('data:application'), JSON.stringify(r.json)?.slice(0, 300));
     r = await req('POST', '/api/me/documents', { token: phys.token, body: { kind: 'certificate', name: 'note.txt', data: DOC_TEXT } });
     check('document wrong mime (text/plain) -> 400', r.status === 400, JSON.stringify(r.json)?.slice(0, 200));
     const bigDoc = 'data:application/pdf;base64,' + Buffer.alloc(5 * 1024 * 1024 + 1).toString('base64');
@@ -1423,6 +1535,8 @@ async function main() {
     // v2.1.13 (H14): approval requires a PASSED interview first.
     const appAInterview = await answerInterview(appA.token, 'all-correct');
     check('application provider A passes interview before approval', appAInterview.submit?.status === 200 && appAInterview.submit?.json?.status === 'passed', JSON.stringify(appAInterview.submit?.json)?.slice(0, 200));
+    const appADocs = await verifyProviderDocs(appA.token, appA.providerId, '01018181818', 'nurse');
+    check('application A licence + identity documents verified before approval', appADocs.ok === true, JSON.stringify(appADocs));
     r = await req('POST', `/api/admin/applications/${appA.providerId}/approve`, { token: adminToken });
     check('admin approves application A -> 200 verified', r.status === 200 && r.json?.status === 'verified', JSON.stringify(r.json)?.slice(0, 200));
     r = await req('POST', `/api/admin/applications/${appA.providerId}/approve`, { token: adminToken });
@@ -1482,7 +1596,7 @@ async function main() {
     const bkCash = r.json?.id;
     r = await req('POST', `/api/bookings/${bkCash}/receipt`, { token: patientToken2, body: { receiptImage: RECEIPT_JPEG } });
     check('receipt upload on a cash booking -> 400', r.status === 400, JSON.stringify(r.json)?.slice(0, 200));
-    // 22f. terms: intermediary clause in both languages, version stays 1.0.
+    // 22f. terms: intermediary clause in both languages, version 1.1.
     r = await req('GET', '/api/terms');
     check('terms v1.1 carries the intermediary clause (AR + EN)', r.status === 200 && r.json?.version === '1.1' && String(r.json?.textAr || '').includes('وسيط تقني يربط بينهما') && String(r.json?.textEn || '').includes('technical intermediary'), JSON.stringify({ version: r.json?.version }));
 
@@ -1498,7 +1612,7 @@ async function main() {
     check('bootstrap has NO old package codes/prices (package12/16,000/28,000 deleted)', !pkgs.some((p) => p.code === 'package12' || p.code === 'package24') && !pkgs.some((p) => p.priceEgp === 16000 || p.priceEgp === 28000), JSON.stringify(pkgs.map((p) => p.code)));
     check('bootstrap packageConfig: 26+4 days, +25% overtime, premium NOT waived by default', r.json?.packageConfig?.days === 26 && r.json?.packageConfig?.offDays === 4 && r.json?.packageConfig?.overtimePremiumPct === 25 && r.json?.packageConfig?.overtimePremiumWaived === false && Array.isArray(r.json?.packageConfig?.conditions) && r.json?.packageConfig?.conditions.length >= 9 && Array.isArray(r.json?.packageConfig?.needs) && r.json?.packageConfig?.needs.length >= 10, JSON.stringify(r.json?.packageConfig));
     // 23b. request validation.
-    const pkgReq = async (body) => req('POST', '/api/package-requests', { token: patientToken2, body: { ...TERMS, patientName: 'Package Patient', packageType: 'package_technician_12', condition: 'After hip surgery, needs daily care', conditionItems: ['post_surgery'], diagnosis: 'Post hip replacement', treatment: 'Painkillers + antibiotics', needs: ['mobility', 'wound_care'], startDate: TODAY, address: 'Quseir, Corniche St 12', distanceKm: 3, notes: '', ...body } });
+    const pkgReq = async (body) => req('POST', '/api/package-requests', { token: patientToken2, body: { ...TERMS, healthDataConsent: true, patientName: 'Package Patient', packageType: 'package_technician_12', condition: 'After hip surgery, needs daily care', conditionItems: ['post_surgery'], diagnosis: 'Post hip replacement', treatment: 'Painkillers + antibiotics', needs: ['mobility', 'wound_care'], startDate: TODAY, address: 'Quseir, Corniche St 12', distanceKm: 3, notes: '', ...body } });
     r = await pkgReq({ packageType: 'nope' });
     check('package request unknown type -> 400', r.status === 400, JSON.stringify(r.json)?.slice(0, 200));
     r = await pkgReq({ condition: '', conditionItems: [] });
@@ -1651,7 +1765,7 @@ async function main() {
     check('quote F with premium waived -> extra day 350 (not 440), total 9400', r.status === 200 && r.json?.quote?.extraDays?.dailyRateEgp === 350 && r.json?.quote?.extraDays?.premiumWaived === true && r.json?.quote?.totalEgp === 9400, JSON.stringify(r.json?.quote));
     r = await req('POST', '/api/admin/package-offer', { token: adminToken, body: { overtimePremiumWaived: false } });
     check('admin clears package offer -> 200', r.status === 200 && r.json?.packageOffer?.overtimePremiumWaived === false, JSON.stringify(r.json)?.slice(0, 200));
-    // 23m. terms §12 package clause (AR + EN), version stays 1.0.
+    // 23m. terms §12 package clause (AR + EN), version 1.1.
     r = await req('GET', '/api/terms');
     check('terms v1.1 carries the monthly-packages clause (AR + EN) with the ladder + elderly treatment rule', r.status === 200 && r.json?.version === '1.1' && String(r.json?.textAr || '').includes('الباقات الشهرية') && String(r.json?.textAr || '').includes('26 يوم رعاية') && String(r.json?.textAr || '').includes('مساعد تمريض') && String(r.json?.textAr || '').includes('أخصائي تمريض') && String(r.json?.textAr || '').includes('8,000') && String(r.json?.textAr || '').includes('علاج المسن') && String(r.json?.textEn || '').includes('Monthly packages') && String(r.json?.textEn || '').includes('nursing assistant') && String(r.json?.textEn || '').includes('treatment/medications'), JSON.stringify({ version: r.json?.version }));
     check('terms carry NO old package prices (16,000 / 28,000 deleted)', r.status === 200 && !String(r.json?.textAr || '').includes('16,000') && !String(r.json?.textAr || '').includes('28,000') && !String(r.json?.textEn || '').includes('16,000') && !String(r.json?.textEn || '').includes('28,000'), JSON.stringify({ version: r.json?.version }));
@@ -1712,7 +1826,7 @@ async function main() {
   check('quote technician package with the assistant -> 409 level gate', r.status === 409 && JSON.stringify(r.json).includes('nursing technician'), JSON.stringify(r.json)?.slice(0, 200));
   r = await req('POST', `/api/admin/providers/${manualProv.providerId}/tier`, { token: adminToken, body: { tier: 'Starter' } });
   check('manual provider set Starter for the specialist gate', r.status === 200 && r.json?.tier === 'Starter', JSON.stringify(r.json));
-  r = await pkgReq({ packageType: 'package_specialist_12' });
+  r = await pkgReq({ packageType: 'package_specialist_12', ...(await highRiskExtras(patientToken2, 'package')) }); // v2.1.16 (A3 + A2/B1, step 3): specialist level needs uploaded order doc + consent against the package risk text
   const pkrSpec = r.json?.id;
   r = await req('POST', `/api/admin/package-requests/${pkrSpec}/quote`, { token: adminToken, body: { finalPriceEgp: 17200, providerId: manualProv.providerId, extraDaysOption: 'none' } });
   check('quote specialist package with a Starter nurse -> 409 specialist gate', r.status === 409 && JSON.stringify(r.json).includes('nursing specialist'), JSON.stringify(r.json)?.slice(0, 200));
@@ -1759,7 +1873,7 @@ async function main() {
     ['package_specialist_24', 28600, 'prov_demo_pro', 1565],
   ];
   for (const [code, price, provId, ot] of overtimeCases) {
-    r = await pkgReq({ packageType: code });
+    r = await pkgReq({ packageType: code, ...(code.startsWith('package_specialist') ? await highRiskExtras(patientToken2, 'package') : {}) }); // v2.1.16 (A3 + A2/B1, step 3): specialist level needs uploaded order doc + consent against the package risk text
     const qid = r.json?.id;
     const q = await req('POST', `/api/admin/package-requests/${qid}/quote`, { token: adminToken, body: { finalPriceEgp: price, providerId: provId, extraDaysOption: 'overtime' } });
     check(`overtime ${code} -> ${ot}/day, total ${price + 4 * ot}`, q.status === 200 && q.json?.quote?.extraDays?.dailyRateEgp === ot && q.json?.quote?.totalEgp === price + 4 * ot, JSON.stringify(q.json?.quote));
@@ -1767,7 +1881,7 @@ async function main() {
 
     // --- 25. v2.1.4: single-day shifts back to 500/850 + launch-month shift offer ---
     console.log('\n[v2.1.4 shift prices 500/850 + launch-month offer]');
-    // The offer defaults OFF; the terms carry the offer clause (v1.0).
+    // The offer defaults OFF; the terms carry the offer clause (v1.1).
     r = await req('GET', '/api/bootstrap');
     check('bootstrap launchOffer defaults inactive', r.json?.launchOffer?.active === false, JSON.stringify(r.json?.launchOffer));
     r = await req('GET', '/api/terms');
@@ -1969,6 +2083,7 @@ async function main() {
     r = await req('POST', '/api/tourist-bookings', { token: patientToken2, body: { ...TERMS,
       patientName: 'Tourist No Receipt', serviceCode: 'tourist_iv', language: 'de', currency: 'eur',
       paymentMethod: 'card', distanceKm: 2, respectCharterAccepted: true, triage: { dangerSigns: [] },
+      doctorOrder: order, ...(await highRiskExtras(patientToken2, 'tourist_iv')), // v2.1.16 (A12 + A2/B1, step 3): order + consent so the RECEIPT gate is what fires
     } });
     check('C6 card tourist booking without receipt -> 400', r.status === 400 && /receipt/i.test(r.json?.message || ''), JSON.stringify(r.json)?.slice(0, 200));
     // Package accept (instapay) without a receipt -> 400. pkrF is still
@@ -2008,8 +2123,9 @@ async function main() {
     }
     const redRetake = await req('POST', '/api/providers/interview/submit', { token: redToken, body: { attemptId: redQ.json?.attemptId, answers: redAnswers, englishAnswers: redEn } });
     check('C2 redProv retakes interview all-correct -> passed', redRetake.status === 200 && redRetake.json?.status === 'passed', JSON.stringify(redRetake.json)?.slice(0, 200));
-    r = await req('POST', `/api/admin/providers/${redProv.providerId}/verify`, { token: adminToken, body: { role: 'nurse' } });
-    check('C2 admin verifies redProv -> verified', r.status === 200 && r.json?.status === 'verified', JSON.stringify(r.json)?.slice(0, 200));
+    const verRed = await verifyProvider(redProv.token, redProv.providerId, '01016161616', 'nurse');
+    r = verRed.ver;
+    check('C2 admin verifies redProv -> verified', verRed.docs.ok === true && r?.status === 200 && r.json?.status === 'verified', JSON.stringify(r.json)?.slice(0, 200));
     // Parameterised visit cycle (provider token + payment method).
     const cycleAs = async (provTok, patientTok, km, pay) => {
       const extra = pay === 'instapay' ? { receiptImage: RECEIPT_JPEG } : {};
@@ -2335,9 +2451,9 @@ async function main() {
       const ua = (obj) => run(`__out = updateAvailable(${JSON.stringify(obj)});`);
       check('§28 update: no latestApp -> no update', ua(null) === false);
       check('§28 update: code 0 / empty URL -> no update', ua({ code: 0, apkUrl: '' }) === false);
-      check('§28 update: same code -> no update', ua({ code: 29, apkUrl: 'https://x/app.apk' }) === false);
-      check('§28 update: newer code + URL -> update', ua({ code: 30, apkUrl: 'https://x/app.apk' }) === true);
-      check('§28 update: newer code but no URL -> no update', ua({ code: 30, apkUrl: '' }) === false);
+      check('§28 update: same code -> no update', ua({ code: 30, apkUrl: 'https://x/app.apk' }) === false);
+      check('§28 update: newer code + URL -> update', ua({ code: 31, apkUrl: 'https://x/app.apk' }) === true);
+      check('§28 update: newer code but no URL -> no update', ua({ code: 31, apkUrl: '' }) === false);
       const dc = (obj) => run(`__out = updateDialogConfig(${JSON.stringify(obj)});`);
       check('§28 update dialog: optional update can be postponed', dc({ code: 22, version: '2.1.8', apkUrl: 'https://x', force: false }).hideCancel === false);
       check('§28 update dialog: forced update cannot be postponed', dc({ code: 22, version: '2.1.8', apkUrl: 'https://x', force: true }).hideCancel === true);
@@ -2438,7 +2554,7 @@ async function main() {
     check('§28 terms page shows a prominent scroll-to-accept hint', webJs.includes('termsScrollMust') && webJs.includes('termsScrollHintBox'), 'no prominent terms hint');
     check('§28 last-screen restore is wired (save on navigate, restore at boot)', webJs.includes('saveLastScreen(hash)') && webJs.includes('restoreLastScreen'), 'last-screen restore not wired');
     check('§28 update checker runs after bootstrap on launch', webJs.includes('await loadBootstrap(); checkForAppUpdate();'), 'update check not wired');
-    check('§28 version header is v2.1.15 code 29', webJs.includes('v2.1.15, code 29'), 'header not bumped');
+    check('§28 version header is v2.1.16 code 30', webJs.includes('v2.1.16, code 30'), 'header not bumped');
   }
 
   // --- §29. v2.1.8: password-gated login + push de-automation + responsive layout ---
@@ -2452,10 +2568,10 @@ async function main() {
     check('§29 register with an invalid phone -> 400', r.status === 400, JSON.stringify(r.json));
     r = await req('POST', '/api/auth/register', { xff, body: { phone: '01029100001', password: 'secret1', terms: { acceptedTerms: false, termsVersion: '1.1' } } });
     check('§29 register without terms acceptance -> 400', r.status === 400, JSON.stringify(r.json));
-    r = await req('POST', '/api/auth/register', { xff, body: { phone: '01029100001', password: 'secret1', terms: TERMS } });
+    r = await req('POST', '/api/auth/register', { xff, body: { phone: '01029100001', password: 'secret1', terms: TERMS, healthDataConsent: true } });
     check('§29 register valid -> 201 + password tokens, no password gate', r.status === 201 && !!r.json?.token && !!r.json?.refreshToken && r.json?.authMethod === 'password' && r.json?.requiresPassword === false, JSON.stringify(r.json));
     const regToken = r.json?.token;
-    r = await req('POST', '/api/auth/register', { xff, body: { phone: '01029100001', password: 'other12', terms: TERMS } });
+    r = await req('POST', '/api/auth/register', { xff, body: { phone: '01029100001', password: 'other12', terms: TERMS, healthDataConsent: true } });
     check('§29 re-registering the same phone -> 409', r.status === 409, JSON.stringify(r.json));
     r = await req('POST', '/api/auth/login-phone', { xff, body: { phone: '01029100001', password: 'secret1' } });
     check('§29 login with the right password -> 200 + authMethod password', r.status === 200 && r.json?.authMethod === 'password' && r.json?.requiresPassword === false, JSON.stringify(r.json));
@@ -2476,7 +2592,7 @@ async function main() {
   // 29b. Rate-limit lockout: 5 failures in 15 minutes lock the phone.
   {
     const xff = '10.29.2.2';
-    r = await req('POST', '/api/auth/register', { xff: '10.29.2.1', body: { phone: '01029100002', password: 'lockme1', terms: TERMS } });
+    r = await req('POST', '/api/auth/register', { xff: '10.29.2.1', body: { phone: '01029100002', password: 'lockme1', terms: TERMS, healthDataConsent: true } });
     check('§29 lockout setup: register -> 201', r.status === 201, JSON.stringify(r.json));
     let fails = 0;
     for (let i = 0; i < 5; i++) {
@@ -2513,7 +2629,7 @@ async function main() {
   // revoked, old password dead, temp login forces a new password.
   {
     const xffReg = '10.29.4.1', xffLogin = '10.29.4.2';
-    r = await req('POST', '/api/auth/register', { xff: xffReg, body: { phone: '01029100004', password: 'resetme', terms: TERMS } });
+    r = await req('POST', '/api/auth/register', { xff: xffReg, body: { phone: '01029100004', password: 'resetme', terms: TERMS, healthDataConsent: true } });
     check('§29 reset setup: register -> 201', r.status === 201, JSON.stringify(r.json));
     const oldRefresh = r.json?.refreshToken;
     r = await req('POST', '/api/admin/password-reset', { token: adminToken, body: { phone: '01029100009' } });
@@ -2603,8 +2719,8 @@ async function main() {
   // 29f. Version header + responsive layout (360–430px audit).
   {
     const webJs = fs.readFileSync(path.join(__dirname, '..', '..', 'web', 'app.js'), 'utf8');
-    check('§29 version header is v2.1.15 code 29', webJs.includes('v2.1.15, code 29'), 'header not bumped');
-    check('§29 APP_VERSION_CODE is 29 / NAME is 2.1.15', webJs.includes('const APP_VERSION_CODE = 29;') && webJs.includes('const APP_VERSION_NAME = "2.1.15";'), 'version constants not bumped');
+    check('§29 version header is v2.1.16 code 30', webJs.includes('v2.1.16, code 30'), 'header not bumped');
+    check('§29 APP_VERSION_CODE is 30 / NAME is 2.1.16', webJs.includes('const APP_VERSION_CODE = 30;') && webJs.includes('const APP_VERSION_NAME = "2.1.16";'), 'version constants not bumped');
     check('§29 footer shows the installed version in-app', webJs.includes('v${APP_VERSION_NAME} (${APP_VERSION_CODE})'), 'footer has no version');
     const css = fs.readFileSync(path.join(__dirname, '..', '..', 'web', 'style.css'), 'utf8');
     check('§29 CSS: no horizontal page scroll (overflow-x clip safety net)', css.includes('overflow-x: clip'), 'no overflow-x guard');
@@ -2624,10 +2740,12 @@ async function main() {
   {
     const xff = '10.29.9.5';
     const dualPhone = '01029100005';
-    r = await req('POST', '/api/auth/register', { xff, body: { phone: dualPhone, password: 'dualpass1', terms: { acceptedTerms: true, termsVersion: '1.1' } } });
+    r = await req('POST', '/api/auth/register', { xff, body: { phone: dualPhone, password: 'dualpass1', terms: { acceptedTerms: true, termsVersion: '1.1' }, healthDataConsent: true } });
     check('§29 dual-role setup: patient registration -> 201', r.status === 201, JSON.stringify(r.json));
     const dualPatientToken = r.json?.accessToken;
-    r = await req('POST', '/api/providers/register', { xff, token: dualPatientToken, body: { ...TERMS, name: 'Dual Role Nurse', providerType: 'nurse', role: 'nurse', nationalId: '30304190100051', licenseNo: 'LIC-DUAL1', qualification: 'دبلوم فني تمريض', certificates: [{ name: 'BLS' }] } });
+    // v2.1.16 (§49): upload the certificate first, submit its document id.
+    const dualCertUp = await req('POST', '/api/me/documents', { xff, token: dualPatientToken, body: { kind: 'certificate', name: 'BLS', data: DOC_PDF } });
+    r = await req('POST', '/api/providers/register', { xff, token: dualPatientToken, body: { ...TERMS, name: 'Dual Role Nurse', providerType: 'nurse', role: 'nurse', nationalId: '30304190100051', licenseNo: 'LIC-DUAL1', qualification: 'دبلوم فني تمريض', certificates: [{ name: 'BLS' }], certificateDocumentIds: [dualCertUp.json?.document?.id] } });
     check('§29 dual-role setup: same phone registers as a provider -> 201', r.status === 201, JSON.stringify(r.json));
     r = await req('POST', '/api/auth/login-phone', { xff, body: { phone: dualPhone, password: 'dualpass1', role: 'patient' } });
     check('§29 dual-role login as patient returns a PATIENT token', r.status === 200 && r.json?.role === 'patient', JSON.stringify(r.json)?.slice(0, 200));
@@ -2691,16 +2809,19 @@ async function main() {
     // system chooser is a full activity, not a WebView popup, and there
     // is no in-app replacement without the Capacitor Camera plugin.
     // v2.1.15: the 10th is drCerts (doctor-join certificate upload).
+    // v2.1.16 (step 3): +2 source occurrences — one shared order-doc
+    // upload template (orderDocUploadHTML, used by the bk/tu/np/po/pkg
+    // forms) and one wound-photo input at completion.
     const fileIds = ['bkReceipt', 'tuReceipt', 'npReceipt', 'poReceipt', 'prCerts', 'drCerts', 'docFile'];
     // trackReceipt is dynamic (trackReceipt_<bookingId>, one input per
     // booking in the list) — match the prefix, not a literal id.
-    check('§30 all 10 file inputs are the known receipt/certificate uploads', fileIds.every((id) => webJs.includes(`id="${id}"`)) && webJs.includes('trackReceipt_') && (webJs.match(/type="file"/g) || []).length === 10, `file inputs: ${(webJs.match(/type="file"/g) || []).length}`);
+    check('§30 all 12 file inputs are the known receipt/certificate/order/photo uploads', fileIds.every((id) => webJs.includes(`id="${id}"`)) && webJs.includes('trackReceipt_') && (webJs.match(/type="file"/g) || []).length === 12, `file inputs: ${(webJs.match(/type="file"/g) || []).length}`);
     // 30d. Safe-area topbar + sheet styles in CSS.
     check('§30 CSS: topbar respects the Android safe area', css.includes('env(safe-area-inset-top'), 'no safe-area rule');
     check('§30 CSS: option-sheet field + list styles exist', css.includes('.app-select') && css.includes('.opt-item') && css.includes('.opt-search'), 'sheet styles missing');
     check('§30 CSS: large complaint rows exist', css.includes('.opt-list.opt-large .opt-item'), 'large-row styles missing');
     // 30e. Version header.
-    check('§30 version header is v2.1.15 code 29', webJs.includes('v2.1.15, code 29') && webJs.includes('const APP_VERSION_CODE = 29;') && webJs.includes('const APP_VERSION_NAME = "2.1.15";'), 'header not bumped');
+    check('§30 version header is v2.1.16 code 30', webJs.includes('v2.1.16, code 30') && webJs.includes('const APP_VERSION_CODE = 30;') && webJs.includes('const APP_VERSION_NAME = "2.1.16";'), 'header not bumped');
     // 30g. The v2.1.9 interview SyntaxError (found by the zero-defect
     // tap-through): three radios embedded JSON.stringify (double
     // quotes) inside a DOUBLE-quoted inline handler — the attribute
@@ -2773,7 +2894,7 @@ async function main() {
     check('§31 broadcast tab shows accounts/devices/audience', webJs.includes('broadcastAccounts') && webJs.includes('broadcastAudience') && webJs.includes('d.broadcastAccounts'), 'broadcast tab labels missing');
     check('§31 broadcast i18n exists in both languages', webJs.includes('broadcastAccounts: "حسابات مسجلة"') && webJs.includes('broadcastAccounts: "Registered accounts"') && webJs.includes('broadcastAudience: "جمهور البث"') && webJs.includes('broadcastAudience: "Broadcast audience"'), 'broadcast i18n missing');
     // 31d. Version bump.
-    check('§31 app.js header + APP_VERSION_NAME are 2.1.15 / code 29', webJs.includes('v2.1.15, code 29') && webJs.includes('const APP_VERSION_NAME = "2.1.15"'), 'version not bumped');
+    check('§31 app.js header + APP_VERSION_NAME are 2.1.16 / code 30', webJs.includes('v2.1.16, code 30') && webJs.includes('const APP_VERSION_NAME = "2.1.16"'), 'version not bumped');
     // 31e. Dashboard counts: the true audience equals the dry-run users
     // count, and it always includes the registered accounts (the v2.1.9
     // 0/0 bug: broadcastUsers counted only phones with an FCM device, so
@@ -2841,7 +2962,7 @@ async function main() {
     const routesSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'routes.js'), 'utf8');
     // 32a. Register with a password -> 201; the refresh record lives ~30 days.
     const xff32 = '10.32.1.1';
-    r = await req('POST', '/api/auth/register', { xff: xff32, body: { phone: '01029200001', password: 'persist1', terms: TERMS } });
+    r = await req('POST', '/api/auth/register', { xff: xff32, body: { phone: '01029200001', password: 'persist1', terms: TERMS, healthDataConsent: true } });
     check('§32 register with a password -> 201 + refresh token', r.status === 201 && !!r.json?.refreshToken && r.json?.authMethod === 'password', JSON.stringify(r.json));
     const regRec = refreshRec(r.json?.refreshToken);
     check('§32 register refresh record expires ~30 days out (not 24h)', !!regRec && regRec.authMethod === 'password' && daysOut(regRec) > 29 && daysOut(regRec) < 31, `daysOut=${daysOut(regRec).toFixed(2)}`);
@@ -2905,7 +3026,8 @@ async function main() {
     const noComments33 = webJs33.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/.*$/gm, '$1');
     const oldCodes = ['physio_general', 'physio_stroke', 'physio_postfracture', 'physio_chest', 'physio_balance', 'physio_massage', 'physio_stretching', 'physio_elderly'];
     check('§33 no old physio_* codes remain in web/app.js', !oldCodes.some((c) => noComments33.includes(c)), oldCodes.filter((c) => noComments33.includes(c)).join(', '));
-    check('§33 FALLBACK has physio_session at 600 with includes fields', webJs33.includes('id: "physio_session"') && webJs33.includes('price: 600, category: "physio"') && webJs33.includes('includes_ar: "تشمل الجلسة:'), 'FALLBACK physio entry wrong');
+    check('§33 FALLBACK has physio_session at 600 with includes fields', webJs33.includes('id: "physio_session"') && webJs33.includes('price: 600, category: "physio"') && webJs33.includes('includes_ar: "تشمل الجلسة الواحدة:'), 'FALLBACK physio entry wrong');
+    check('§33 FALLBACK physio states one session + stroke needs a doctor plan (audit B12)', webJs33.includes('تأهيل ما بعد الجلطة يتطلب خطة علاجية من الطبيب المعالج') && !webJs33.includes('تأهيل ما بعد الجلطة، تمارين ما بعد الكسور'), 'FALLBACK physio scope wrong');
     check('§33 i18n has svc_physio_session in both languages', webJs33.includes('svc_physio_session: "جلسة علاج طبيعي"') && webJs33.includes('svc_physio_session: "Physiotherapy session"'), 'name key missing');
     check('§33 serviceIncludes helper reads bootstrap/FALLBACK fields', webJs33.includes('function serviceIncludes(id)') && webJs33.includes('s.includes_ar') && webJs33.includes('s.includes_en'), 'helper missing');
     check('§33 service cards render the includes note under the name', webJs33.includes('${serviceIncludes(s.id) ? `<div class="note">${esc(serviceIncludes(s.id))}</div>` : ""}'), 'card note missing');
@@ -2947,7 +3069,7 @@ async function main() {
     check('§34 broadcast form has an in-app clear button', webJs34.includes('onclick="clearBroadcastForm()"') && webJs34.includes('t("broadcastClear")'), 'clear button missing');
     check('§34 broadcastClear i18n exists in both languages', webJs34.includes('broadcastClear: "مسح الرسالة"') && webJs34.includes('broadcastClear: "Clear message"'), 'clear i18n missing');
     check('§34 broadcast title/body text and flow unchanged', webJs34.includes('id="bcTitle"') && webJs34.includes('id="bcBody"') && webJs34.includes('window.sendBroadcast = async function (dryRun)'), 'broadcast form/flow changed');
-    check('§34 version header is v2.1.15 code 29', webJs34.includes('v2.1.15, code 29') && webJs34.includes('const APP_VERSION_CODE = 29;') && webJs34.includes('const APP_VERSION_NAME = "2.1.15";'), 'version not bumped');
+    check('§34 version header is v2.1.16 code 30', webJs34.includes('v2.1.16, code 30') && webJs34.includes('const APP_VERSION_CODE = 30;') && webJs34.includes('const APP_VERSION_NAME = "2.1.16";'), 'version not bumped');
     // 34c. Static: the native guard exists in MainActivity.
     const main34 = fs.readFileSync(path.join(__dirname, '..', '..', 'android', 'android', 'app', 'src', 'main', 'java', 'com', 'shifacare', 'elquseir', 'MainActivity.java'), 'utf8');
     check('§34 MainActivity aborts floating action modes at creation', main34.includes('public ActionMode onWindowStartingActionMode(ActionMode.Callback callback, int type)') && main34.includes('if (type == ActionMode.TYPE_FLOATING)') && main34.includes('return null;'), 'onWindowStartingActionMode guard missing');
@@ -3050,7 +3172,7 @@ async function main() {
     const webJs35 = fs.readFileSync(path.join(__dirname, '..', '..', 'web', 'app.js'), 'utf8');
     // 35a. GET /api/me/devices: the honest per-user device count.
     const xff35 = '10.35.1.1';
-    const reg35 = await req('POST', '/api/auth/register', { xff: xff35, body: { phone: '01029300001', password: 'pushreg1', terms: TERMS } });
+    const reg35 = await req('POST', '/api/auth/register', { xff: xff35, body: { phone: '01029300001', password: 'pushreg1', terms: TERMS, healthDataConsent: true } });
     const tok35 = reg35.json?.token;
     check('§35 register for the push-device checks', reg35.status === 201 && !!tok35, JSON.stringify(reg35.json)?.slice(0, 120));
     if (tok35) {
@@ -3291,12 +3413,14 @@ async function main() {
       const tok = v.json?.accessToken;
       await req('POST', '/api/me/terms', { xff: XFF37B, token: tok, body: { acceptedTerms: true, termsVersion: '1.1' } });
       const nationalId = `303041901${phone.slice(-4)}1`;
+      // v2.1.16 (§49): upload the certificate first, submit its document id.
+      const certUp37 = await req('POST', '/api/me/documents', { xff: XFF37B, token: tok, body: { kind: 'certificate', name: 'BLS', data: DOC_PDF } });
       const reg = await req('POST', '/api/providers/register', { xff: XFF37B, token: tok, body: { ...TERMS,
         name: `Test ${role}`, providerType: role, role, nationalId, licenseNo: `LIC-${phone.slice(-4)}`,
-        qualification: 'دبلوم فني تمريض', certificates: [{ name: 'BLS' }],
+        qualification: 'دبلوم فني تمريض', certificates: [{ name: 'BLS' }], certificateDocumentIds: [certUp37.json?.document?.id],
       } });
       const login = await req('POST', '/api/auth/login-phone', { xff: XFF37B, body: { phone, role: 'provider' } });
-      return { token: login.json?.accessToken || tok, providerId: login.json?.providerId || reg.json?.id, reg, regStatus: reg.status };
+      return { token: reg.json?.tokens?.accessToken || login.json?.accessToken || tok, providerId: login.json?.providerId || reg.json?.id, reg, regStatus: reg.status, phone };
     };
     const mr37 = await register37('01037373737', 'nurse');
     check('§37 manual-review provider registered', mr37.regStatus === 201, JSON.stringify(mr37.reg));
@@ -3306,6 +3430,8 @@ async function main() {
     check('§37 interview start while manual-review -> 409', r.status === 409 && String(JSON.stringify(r.json)).includes('manual_review'), JSON.stringify(r.json)?.slice(0, 200));
     r = await req('GET', '/api/providers/interview/questions', { token: mr37.token });
     check('§37 interview questions fetch while manual-review -> 409', r.status === 409 && String(JSON.stringify(r.json)).includes('manual_review'), JSON.stringify(r.json)?.slice(0, 200));
+    const mrDocs37 = await verifyProviderDocs(mr37.token, mr37.providerId, '01037373737', 'nurse');
+    check('§37 manual-review provider identity document verified before the admin pass', mrDocs37.ok === true, JSON.stringify(mrDocs37));
     r = await req('POST', `/api/admin/providers/${mr37.providerId}/interview`, { token: adminToken, body: { decision: 'pass' } });
     check('§37 admin passes manual-review interview -> passed, points 10', r.status === 200 && r.json?.interviewStatus === 'passed' && r.json?.points?.interview === 10, JSON.stringify(r.json)?.slice(0, 300));
     const mrPass = await answerInterview(mr37.token, 'all-correct');
@@ -3604,15 +3730,18 @@ async function main() {
       return { token: v.json?.accessToken, phone };
     };
     const patientPw39 = async (phone, extraBody = {}) => {
-      const reg = await req('POST', '/api/auth/register', { xff: XFF39, body: { phone, password: 'secret1', terms: TERMS, ...extraBody } });
+      const reg = await req('POST', '/api/auth/register', { xff: XFF39, body: { phone, password: 'secret1', terms: TERMS, healthDataConsent: true, ...extraBody } });
       const login = await req('POST', '/api/auth/login-phone', { xff: XFF39, body: { phone, password: 'secret1' } });
       return { token: login.json?.accessToken || reg.json?.accessToken, reg, phone };
     };
     const verify39 = async (prov, role = 'nurse') => {
       const iv = await answerInterview(prov.token, 'all-correct');
       const passed = iv.submit?.status === 200 && iv.submit?.json?.status === 'passed';
+      // v2.1.16 (audit A10, step 6): activation needs the admin-verified
+      // licence + identity documents first.
+      const docs = await verifyProviderDocs(prov.token, prov.providerId, prov.phone, role);
       const ver = await req('POST', `/api/admin/providers/${prov.providerId}/verify`, { token: adminToken, body: { role } });
-      return { passed, verified: ver.status === 200 && ver.json?.status === 'verified', ver };
+      return { passed, docsOk: docs.ok, verified: ver.status === 200 && ver.json?.status === 'verified', ver };
     };
     const book39 = async (patientToken, serviceCode, extra = {}) => req('POST', '/api/bookings', { token: patientToken, body: { ...TERMS,
       patientName: 'Test Patient', serviceCode, paymentMethod: 'cash_receipt',
@@ -3725,12 +3854,16 @@ async function main() {
     const atsV39 = await req('POST', '/api/otp/verify', { xff: XFF39, body: { phone: atsPhone39, code: atsCode39 } });
     const atsTok39 = atsV39.json?.accessToken;
     await req('POST', '/api/me/terms', { xff: XFF39, token: atsTok39, body: { acceptedTerms: true, termsVersion: '1.1' } });
+    // v2.1.16 (§49): upload the certificate first — the success case
+    // submits its document id; the no-certificate case submits none.
+    const atsCertUp39 = await req('POST', '/api/me/documents', { xff: XFF39, token: atsTok39, body: { kind: 'certificate', name: 'BLS', data: DOC_PDF } });
+    const atsCertDocId39 = atsCertUp39.json?.document?.id;
     const atsReg39 = async (over) => req('POST', '/api/providers/register', { xff: XFF39, token: atsTok39, body: { ...TERMS,
       name: 'Test nurse', providerType: 'nurse', role: 'nurse', nationalId: '30304190100061', licenseNo: 'LIC-0006',
-      qualification: 'دبلوم فني تمريض', certificates: [{ name: 'BLS' }], ...over } });
+      qualification: 'دبلوم فني تمريض', certificates: [{ name: 'BLS' }], certificateDocumentIds: [atsCertDocId39], ...over } });
     r = await atsReg39({ qualification: '' });
     check('§39 ATS gate: no qualification -> 400 ats_gate_failed (qualification)', r.status === 400 && r.json?.error === 'ats_gate_failed' && (r.json?.failedGates || []).some((g) => g.gate === 'qualification'), JSON.stringify(r.json));
-    r = await atsReg39({ certificates: [] });
+    r = await atsReg39({ certificates: [], certificateDocumentIds: [] });
     check('§39 ATS gate: no certificate -> 400 ats_gate_failed (certificate)', r.status === 400 && r.json?.error === 'ats_gate_failed' && (r.json?.failedGates || []).some((g) => g.gate === 'certificate'), JSON.stringify(r.json));
     r = await atsReg39({});
     check('§39 ATS gates pass with qualification + certificate -> 201', r.status === 201 && r.json?.atsGates?.passed === true, JSON.stringify(r.json));
@@ -3822,12 +3955,12 @@ async function main() {
     const bagVer39 = await verify39(bagProv39);
     check('§39 bag provider verified', bagVer39.passed && bagVer39.verified, JSON.stringify(bagVer39.ver));
     r = await req('POST', `/api/admin/providers/${bagProv39.providerId}/bag`, { token: adminToken, body: { action: 'issue' } });
-    check('§39 admin issues a bag -> 201, 3150 EGP, active, 0 paid', r.status === 201 && r.json?.priceEgp === 3150 && r.json?.status === 'active' && r.json?.paidEgp === 0, JSON.stringify(r.json));
+    check('§39 admin issues a bag -> 201, 4000 EGP, active, 0 paid', r.status === 201 && r.json?.priceEgp === 4000 && r.json?.status === 'active' && r.json?.paidEgp === 0, JSON.stringify(r.json));
     const bagId39 = r.json?.id;
     r = await req('POST', `/api/admin/providers/${bagProv39.providerId}/bag`, { token: adminToken, body: { action: 'issue' } });
     check('§39 second active bag for the same provider -> 409', r.status === 409, JSON.stringify(r.json));
     r = await req('GET', '/api/providers/bag', { token: bagProv39.token });
-    check('§39 provider sees their active bag (3150 / 0 paid / 3150 remaining)', r.status === 200 && r.json?.active?.id === bagId39 && r.json?.active?.remainingEgp === 3150, JSON.stringify(r.json));
+    check('§39 provider sees their active bag (4000 / 0 paid / 4000 remaining)', r.status === 200 && r.json?.active?.id === bagId39 && r.json?.active?.remainingEgp === 4000, JSON.stringify(r.json));
     r = await req('GET', '/api/admin/bags', { token: adminToken });
     check('§39 admin bags list shows the bag with provider name/phone', r.status === 200 && (r.json?.bags || []).some((b) => b.id === bagId39 && b.providerPhone === '01039000011'), JSON.stringify((r.json?.bags || []).slice(0, 2)));
     r = await req('POST', `/api/admin/providers/${bagProv39.providerId}/bag`, { token: adminToken, body: { action: 'return' } });
@@ -3844,7 +3977,7 @@ async function main() {
     r = await req('POST', '/api/jobs/sweep', { token: adminToken });
     check('§39 sweep after forfeit runs', r.status === 200 && r.json?.ok === true, JSON.stringify(r.json)?.slice(0, 200));
     r = await req('GET', '/api/providers/wallet', { token: bagProv39.token });
-    check('§39 provider wallet lists own settlements with the bag forfeit line (3150)', r.status === 200 && (r.json?.settlements || []).some((s) => s.providerId === bagProv39.providerId && (s.totals?.bagForfeitEgp || 0) === 3150), JSON.stringify((r.json?.settlements || []).map((s) => s.totals)).slice(0, 300));
+    check('§39 provider wallet lists own settlements with the bag forfeit line (4000)', r.status === 200 && (r.json?.settlements || []).some((s) => s.providerId === bagProv39.providerId && (s.totals?.bagForfeitEgp || 0) === 4000), JSON.stringify((r.json?.settlements || []).map((s) => s.totals)).slice(0, 300));
 
     // 39j. Seeded second server: commission band steps 0 -> 2 on two
     // months of 200 visits (never back up), phase prices follow, the
@@ -3871,7 +4004,7 @@ async function main() {
       const seed39 = {
         bookings: seedBookings39,
         providers: { prov_seed: { id: 'prov_seed', demo: false, phone: '01000000002', name: 'Seed Provider', role: 'nurse', providerType: 'nurse', city: 'el-quseir', tier: 'Elite', status: 'verified', nationalIdLast4: '0002', licenseLast4: 'SEED', certificates: [{ name: 'BLS', verified: false }], courses: [], languageCertificates: [], extraLanguages: [], claimedLanguages: [], qualification: 'دبلوم فني تمريض', cv: { qualification: 'دبلوم فني تمريض', experienceYears: null, workplace: null, summary: null, languages: [] }, atsGates: { passed: true, failed: [] }, lastReevaluatedAt: new Date(Date.now() - 210 * 24 * 60 * 60 * 1000).toISOString(), interviewStatus: 'passed', interviewScore: 36, interviewPoints: 20, ratingAvg: null, completedVisits: 0, casesByWeek: {}, joinedAt: new Date().toISOString(), createdAt: new Date().toISOString(), warnings: [], suspended: false, permanentBan: false, documents: [], cvEvaluation: null, verifiedCertificates: 0 } },
-        bags: [{ id: 'bag_seed', providerId: 'prov_seed', priceEgp: 3150, paidEgp: 0, status: 'active', installments: [], issuedAt: new Date().toISOString(), issuedBy: 'admin' }],
+        bags: [{ id: 'bag_seed', providerId: 'prov_seed', priceEgp: 4000, paidEgp: 0, status: 'active', installments: [], issuedAt: new Date().toISOString(), issuedBy: 'admin' }],
         commissionBand: { index: 0, history: [], lastReviewMonth: curKey39 },
       };
       fs.writeFileSync(DATA39, JSON.stringify(seed39));
@@ -3904,10 +4037,10 @@ async function main() {
           check('§39 seeded sweep re-evaluates the overdue provider (manual Elite -> Starter)', r.status === 200 && (r.json?.reevaluated || []).some((x) => x.providerId === 'prov_seed' && x.previousTier === 'Elite' && x.tier === 'Starter' && x.tierDropped === true), JSON.stringify(r.json?.reevaluated));
           r = await req39b('GET', '/api/admin/settlements?providerId=prov_seed', { token: tok39b });
           const stl39 = (r.json?.settlements || [])[0];
-          check('§39 bag settlement: app owes 65 (315 - 250 installment), bag 250 deducted, 2900 remaining', !!stl39 && stl39.totals?.appOwesProviderEgp === 65 && stl39.totals?.providerOwesAppEgp === 0 && stl39.totals?.bagInstallmentEgp === 250 && stl39.totals?.bagRemainingEgp === 2900 && stl39.totals?.bagId === 'bag_seed', JSON.stringify(stl39?.totals));
+          check('§39 bag settlement: app owes 65 (315 - 250 installment), bag 250 deducted, 3750 remaining', !!stl39 && stl39.totals?.appOwesProviderEgp === 65 && stl39.totals?.providerOwesAppEgp === 0 && stl39.totals?.bagInstallmentEgp === 250 && stl39.totals?.bagRemainingEgp === 3750 && stl39.totals?.bagId === 'bag_seed', JSON.stringify(stl39?.totals));
           r = await req39b('GET', '/api/admin/bags', { token: tok39b });
           const bagSeed39 = (r.json?.bags || []).find((b) => b.id === 'bag_seed');
-          check('§39 bag record after the settlement: 250 paid, 2900 remaining', !!bagSeed39 && bagSeed39.paidEgp === 250 && bagSeed39.remainingEgp === 2900, JSON.stringify(bagSeed39));
+          check('§39 bag record after the settlement: 250 paid, 3750 remaining', !!bagSeed39 && bagSeed39.paidEgp === 250 && bagSeed39.remainingEgp === 3750, JSON.stringify(bagSeed39));
           r = await req39b('POST', '/api/admin/providers/prov_seed/bag', { token: tok39b, body: { action: 'forfeit' } });
           check('§39 forfeit the seeded bag -> forfeit', r.status === 200 && r.json?.status === 'forfeit', JSON.stringify(r.json));
           // The forfeit debt lands in the NEXT week's settlement (the
@@ -3929,7 +4062,7 @@ async function main() {
           check('§39 second seeded sweep runs (new week)', r.status === 200 && r.json?.ok === true, JSON.stringify(r.json)?.slice(0, 200));
           r = await req39b('GET', '/api/admin/settlements?providerId=prov_seed', { token: tok39c });
           const stl2_39 = (r.json?.settlements || [])[0]; // newest first: [0] is the forfeit settlement, [1] the original
-          check('§39 forfeit settlement: provider owes the 2900 remainder once', (r.json?.settlements || []).length === 2 && !!stl2_39 && stl2_39.totals?.bagForfeitEgp === 2900 && stl2_39.totals?.providerOwesAppEgp === 2900 && stl2_39.totals?.appOwesProviderEgp === 0, JSON.stringify(stl2_39?.totals));
+          check('§39 forfeit settlement: provider owes the 3750 remainder once', (r.json?.settlements || []).length === 2 && !!stl2_39 && stl2_39.totals?.bagForfeitEgp === 3750 && stl2_39.totals?.providerOwesAppEgp === 3750 && stl2_39.totals?.appOwesProviderEgp === 0, JSON.stringify(stl2_39?.totals));
           r = await req39b('POST', '/api/jobs/sweep', { token: tok39c });
           r = await req39b('GET', '/api/admin/settlements?providerId=prov_seed', { token: tok39c });
           check('§39 third sweep creates no third settlement (forfeit applied once)', (r.json?.settlements || []).length === 2, JSON.stringify({ count: (r.json?.settlements || []).length }));
@@ -3969,11 +4102,13 @@ async function main() {
     const drV = await req('POST', '/api/otp/verify', { body: { phone: drPhone, code: drCode } });
     const drTok = drV.json?.accessToken;
     await req('POST', '/api/me/terms', { token: drTok, body: { acceptedTerms: true, termsVersion: '1.1' } });
+    // v2.1.16 (§49): upload the certificate first, submit its document id.
+    const drCertUp = await req('POST', '/api/me/documents', { token: drTok, body: { kind: 'certificate', name: 'MBBS Certificate', data: DOC_PDF } });
     const drReg = await req('POST', '/api/providers/register-doctor', { token: drTok, body: { ...TERMS,
       name: 'Test Doctor', providerType: 'doctor', role: 'doctor',
       nationalId: `290051502${drPhone.slice(-4)}1`, licenseNo: `LIC-DR-${drPhone.slice(-4)}`,
       qualification: 'بكالوريوس طب وجراحة', specialty: 'طب عام',
-      certificates: [{ name: 'MBBS Certificate' }], city: 'el-quseir',
+      certificates: [{ name: 'MBBS Certificate' }], certificateDocumentIds: [drCertUp.json?.document?.id], city: 'el-quseir',
     } });
     check('§40 doctor-join endpoint registers a doctor (201)', drReg.status === 201, `status=${drReg.status} ${JSON.stringify(drReg.json || {}).slice(0, 200)}`);
     const drId = drReg.json?.id;
@@ -3999,8 +4134,990 @@ async function main() {
     }
     const drSub = await req('POST', '/api/providers/interview/submit', { token: drToken, body: { attemptId: drStart.json.attemptId, answers: drAnswers, englishAnswers: drEn } });
     check('§40 doctor passes the 36-question interview (all-correct)', drSub.status === 200 && drSub.json?.result === 'passed', `status=${drSub.status} result=${drSub.json?.result}`);
-    const drVer = await req('POST', `/api/admin/providers/${drId}/verify`, { token: adminToken, body: { role: 'doctor' } });
-    check('§40 admin verifies the doctor (role doctor)', drVer.status === 200 && drVer.json?.status === 'verified', `status=${drVer.status} ${drVer.json?.status}`);
+    const verDr40 = await verifyProvider(drToken, drId, drPhone, 'doctor', 'doctor');
+    const drVer = verDr40.ver;
+    check('§40 admin verifies the doctor (role doctor)', verDr40.docs.ok === true && drVer?.status === 200 && drVer.json?.status === 'verified', `status=${drVer?.status} ${drVer.json?.status}`);
+  }
+
+  // --- §41 v2.1.16 step 1 (audit A1 + A12 + B4): acceptance-scope gates —
+  // doctor-only services, tourist IV high-risk, nurse-only cannula/injection.
+  {
+    console.log('\n[§41 v2.1.16 step 1: doctor-only + tourist-IV + nurse-only gates]');
+    // Catalog side of the gates, via bootstrap (prices unchanged).
+    r = await req('GET', '/api/bootstrap');
+    const svc41 = (code) => (r.json?.services || []).find((s) => s.code === code);
+    const tour41 = (code) => (r.json?.tourist_services || []).find((s) => s.code === code);
+    check('§41 bootstrap gp/specialist/video are category doctor (prices unchanged)', svc41('gp')?.category === 'doctor' && svc41('gp')?.price_egp === 750 && svc41('specialist')?.category === 'doctor' && svc41('specialist')?.price_egp === 1200 && svc41('video')?.category === 'doctor' && svc41('video')?.price_egp === 450, JSON.stringify([svc41('gp'), svc41('specialist'), svc41('video')]));
+    check('§41 bootstrap injection + allergy_test are high-risk with doctor order (450 unchanged)', svc41('injection')?.riskLevel === 'high' && svc41('injection')?.requiresDoctorOrder === true && svc41('allergy_test')?.riskLevel === 'high' && svc41('allergy_test')?.requiresDoctorOrder === true && svc41('injection')?.price_egp === 450 && svc41('allergy_test')?.price_egp === 450, JSON.stringify([svc41('injection'), svc41('allergy_test')]));
+    check('§41 bootstrap cannula is nurse-only (450 unchanged)', svc41('cannula')?.nurseOnly === true && svc41('cannula')?.price_egp === 450, JSON.stringify(svc41('cannula')));
+    check('§41 bootstrap tourist_iv is high-risk with doctor order ($75/€65 unchanged)', tour41('tourist_iv')?.riskLevel === 'high' && tour41('tourist_iv')?.requiresDoctorOrder === true && tour41('tourist_iv')?.usd === 75 && tour41('tourist_iv')?.eur === 65, JSON.stringify(tour41('tourist_iv')));
+    // Client mirrors the catalog (offline fallback + radar badge).
+    const webJs41 = fs.readFileSync(path.join(__dirname, '..', '..', 'web', 'app.js'), 'utf8');
+    check('§41 web fallback mirrors doctor category + doctor radar badge', webJs41.includes('{ id: "gp",          icon: "👨‍⚕️", price: 750, category: "doctor" }') && webJs41.includes('cat_doctor: "طبيب"') && webJs41.includes('cat_doctor: "Doctor"') && webJs41.includes('b.category === "doctor"'), 'web category drift');
+    check('§41 web fallback marks injection + allergy_test high-risk with doctor order', webJs41.includes('{ id: "injection",        icon: "💉", price: 450, riskLevel: "high", requiresDoctorOrder: true }') && webJs41.includes('allergy_test",     icon: "💉", price: 450, riskLevel: "high", requiresDoctorOrder: true'), 'web risk drift');
+
+    const order41 = { doctorName: 'Dr. Ahmed', orderNumber: 'ORD-123' };
+    const book41 = async (serviceCode, extra = {}) => req('POST', '/api/bookings', { token: patientToken2, body: { ...TERMS,
+      patientName: 'Gate Test', serviceCode, paymentMethod: 'cash_receipt',
+      distanceKm: 2, respectCharterAccepted: true, triage: { dangerSigns: [] }, ...extra,
+    } });
+    const bookTourist41 = async (serviceCode, extra = {}) => req('POST', '/api/tourist-bookings', { token: patientToken2, body: { ...TERMS,
+      patientName: 'Tourist Gate Test', serviceCode, language: 'en', currency: 'usd',
+      paymentMethod: 'cash_receipt', distanceKm: 2, respectCharterAccepted: true, triage: { dangerSigns: [] }, ...extra,
+    } });
+    // Fixtures: fresh assistant + nurse (distinct xff — the login-phone
+    // IP bucket is near its limit this late in the run, see §29).
+    const asst41 = await registerProvider('01041510051', 'assistant', { xff: '10.51.0.1' });
+    check('§41 assistant registered', asst41.regStatus === 201, JSON.stringify(asst41.reg?.json)?.slice(0, 200));
+    const asstInt41 = await answerInterview(asst41.token, 'all-correct');
+    check('§41 assistant passes interview', asstInt41.submit?.status === 200 && asstInt41.submit?.json?.status === 'passed', JSON.stringify(asstInt41.submit?.json));
+    const verAsst41 = await verifyProvider(asst41.token, asst41.providerId, '01041510051', 'assistant');
+    r = verAsst41.ver;
+    check('§41 admin verifies assistant', verAsst41.docs.ok === true && r?.status === 200 && r.json?.status === 'verified', JSON.stringify(r.json)?.slice(0, 200));
+    // English badge first: the tourist accept below must fail on the
+    // ROLE gate, not the language gate.
+    const asstEn41 = await answerLanguageTest(asst41.token, 'en', 'all-correct');
+    check('§41 assistant passes English test (tourist badge)', asstEn41.submit?.status === 200 && asstEn41.submit?.json?.passed === true, JSON.stringify(asstEn41.submit?.json));
+    const nurse41 = await registerProvider('01041510052', 'nurse', { xff: '10.51.0.2' });
+    check('§41 nurse registered', nurse41.regStatus === 201, JSON.stringify(nurse41.reg?.json)?.slice(0, 200));
+    const nurseInt41 = await answerInterview(nurse41.token, 'all-correct');
+    check('§41 nurse passes interview', nurseInt41.submit?.status === 200 && nurseInt41.submit?.json?.status === 'passed', JSON.stringify(nurseInt41.submit?.json));
+    const verNurse41 = await verifyProvider(nurse41.token, nurse41.providerId, '01041510052', 'nurse');
+    r = verNurse41.ver;
+    check('§41 admin verifies nurse', verNurse41.docs.ok === true && r?.status === 200 && r.json?.status === 'verified', JSON.stringify(r.json)?.slice(0, 200));
+    const nurseEn41 = await answerLanguageTest(nurse41.token, 'en', 'all-correct');
+    check('§41 nurse passes English test (tourist badge)', nurseEn41.submit?.status === 200 && nurseEn41.submit?.json?.passed === true, JSON.stringify(nurseEn41.submit?.json));
+    // Doctor fixture via the doctor-join endpoint (public registration
+    // rejects providerType doctor — see §40).
+    const dr41Phone = '01041510053';
+    await req('POST', '/api/otp/request', { xff: '10.51.0.3', body: { phone: dr41Phone, channel: 'whatsapp' } });
+    const dr41Code = await mockCode(dr41Phone);
+    const dr41V = await req('POST', '/api/otp/verify', { xff: '10.51.0.3', body: { phone: dr41Phone, code: dr41Code } });
+    const dr41Tok = dr41V.json?.accessToken;
+    await req('POST', '/api/me/terms', { xff: '10.51.0.3', token: dr41Tok, body: { acceptedTerms: true, termsVersion: '1.1' } });
+    // v2.1.16 (§49): upload the certificate first, submit its document id.
+    const dr41CertUp = await req('POST', '/api/me/documents', { xff: '10.51.0.3', token: dr41Tok, body: { kind: 'certificate', name: 'MBBS Certificate', data: DOC_PDF } });
+    const dr41Reg = await req('POST', '/api/providers/register-doctor', { token: dr41Tok, body: { ...TERMS,
+      name: 'Test Doctor 41', providerType: 'doctor', role: 'doctor',
+      nationalId: `290051502${dr41Phone.slice(-4)}1`, licenseNo: `LIC-DR-${dr41Phone.slice(-4)}`,
+      qualification: 'بكالوريوس طب وجراحة', specialty: 'طب عام',
+      certificates: [{ name: 'MBBS Certificate' }], certificateDocumentIds: [dr41CertUp.json?.document?.id], city: 'el-quseir',
+    } });
+    check('§41 doctor registered via doctor-join', dr41Reg.status === 201, `status=${dr41Reg.status} ${JSON.stringify(dr41Reg.json || {}).slice(0, 200)}`);
+    const dr41Id = dr41Reg.json?.id;
+    const dr41Token = dr41Reg.json?.tokens?.accessToken || dr41Tok;
+    const dr41Start = await req('POST', '/api/providers/interview/start', { token: dr41Token });
+    const dr41Bank = [...MCQ, ...INTERVIEW_ROLE_QUESTIONS.doctor];
+    const dr41Answers = {};
+    for (const q of dr41Start.json?.questions || []) {
+      const bankQ = dr41Bank.find((x) => x.id === q.id);
+      const correctText = bankQ?.options.find((o) => o.key === bankQ.correct)?.text;
+      dr41Answers[q.id] = q.options.findIndex((o) => o.text === correctText);
+    }
+    const dr41En = {};
+    for (const q of (dr41Start.json?.englishCheck?.questions || [])) {
+      const bankQ = ENGLISH_CHECK.find((x) => x.id === q.id);
+      const correctText = bankQ?.options.find((o) => o.key === bankQ.correct)?.text;
+      dr41En[q.id] = q.options.findIndex((o) => o.text === correctText);
+    }
+    const dr41Sub = await req('POST', '/api/providers/interview/submit', { token: dr41Token, body: { attemptId: dr41Start.json.attemptId, answers: dr41Answers, englishAnswers: dr41En } });
+    check('§41 doctor passes the interview', dr41Sub.status === 200 && dr41Sub.json?.result === 'passed', `status=${dr41Sub.status} result=${dr41Sub.json?.result}`);
+    const verDr41 = await verifyProvider(dr41Token, dr41Id, dr41Phone, 'doctor', 'doctor');
+    r = verDr41.ver;
+    check('§41 admin verifies doctor', verDr41.docs.ok === true && r?.status === 200 && r.json?.status === 'verified', JSON.stringify(r.json)?.slice(0, 200));
+
+    // A1 — doctor-only services (accept gate + radar).
+    r = await book41('gp');
+    check('§41 gp booking -> 201, 750 EGP, category doctor', r.status === 201 && r.json?.amountEgp === 750 && r.json?.category === 'doctor', JSON.stringify(r.json)?.slice(0, 300));
+    const bkGp41 = r.json?.id;
+    r = await book41('standard');
+    check('§41 standard booking for the radar comparison -> 201', r.status === 201, JSON.stringify(r.json)?.slice(0, 200));
+    const bkStd41 = r.json?.id;
+    // Elite first, so the radar check tests the doctor-only filter —
+    // not the Elite early-access gate (§18 pattern).
+    r = await req('POST', `/api/admin/providers/${asst41.providerId}/tier`, { token: adminToken, body: { tier: 'Elite' } });
+    check('§41 assistant temporarily Elite for the radar check', r.status === 200 && r.json?.tier === 'Elite', JSON.stringify(r.json));
+    r = await req('GET', '/api/providers/radar', { token: asst41.token });
+    const radar41 = (r.json?.pending || []).map((b) => b.id);
+    check('§41 assistant radar hides gp, shows standard', r.status === 200 && !radar41.includes(bkGp41) && radar41.includes(bkStd41), JSON.stringify(radar41));
+    r = await req('POST', `/api/bookings/${bkGp41}/accept`, { token: asst41.token });
+    check('§41 (a) assistant accepting gp -> 403 doctor-only', r.status === 403 && /doctor/i.test(r.json?.message || ''), JSON.stringify(r.json)?.slice(0, 200));
+    r = await req('POST', `/api/bookings/${bkGp41}/accept`, { token: nurse41.token });
+    check('§41 (b) nurse accepting gp -> 403 doctor-only', r.status === 403 && /doctor/i.test(r.json?.message || ''), JSON.stringify(r.json)?.slice(0, 200));
+    r = await req('POST', `/api/bookings/${bkGp41}/accept`, { token: dr41Token });
+    check('§41 (c) doctor accepting gp -> 200', r.status === 200 && r.json?.status === 'accepted', JSON.stringify(r.json)?.slice(0, 200));
+
+    // B4 — cannula-only + injections are nurse-only / high-risk.
+    r = await book41('cannula');
+    check('§41 cannula booking -> 201, 450 EGP', r.status === 201 && r.json?.amountEgp === 450, JSON.stringify(r.json)?.slice(0, 200));
+    const bkCan41 = r.json?.id;
+    r = await req('POST', `/api/bookings/${bkCan41}/accept`, { token: asst41.token });
+    check('§41 (f) assistant accepting cannula -> 403 nurse-only', r.status === 403 && /Nursing assistants cannot/.test(r.json?.message || ''), JSON.stringify(r.json)?.slice(0, 200));
+    r = await req('POST', `/api/bookings/${bkCan41}/accept`, { token: nurse41.token });
+    check('§41 nurse accepting cannula -> 200', r.status === 200 && r.json?.status === 'accepted', JSON.stringify(r.json)?.slice(0, 200));
+    r = await book41('injection');
+    check('§41 injection without order/consent -> 400 (high-risk)', r.status === 400, JSON.stringify(r.json)?.slice(0, 200));
+    r = await book41('injection', { ...(await highRiskExtras(patientToken2, 'injection')) });
+    check('§41 injection with order + consent -> 201, 450 EGP', r.status === 201 && r.json?.amountEgp === 450 && r.json?.doctorOrderDocumentId === orderDocIds[patientToken2], JSON.stringify(r.json)?.slice(0, 200));
+    const bkInj41 = r.json?.id;
+    r = await req('POST', `/api/bookings/${bkInj41}/accept`, { token: asst41.token });
+    check('§41 (g) assistant accepting injection -> 403 high-risk', r.status === 403 && /Nursing assistants cannot/.test(r.json?.message || ''), JSON.stringify(r.json)?.slice(0, 200));
+    r = await req('POST', `/api/bookings/${bkInj41}/accept`, { token: nurse41.token });
+    check('§41 nurse accepting injection -> 200', r.status === 200 && r.json?.status === 'accepted', JSON.stringify(r.json)?.slice(0, 200));
+    // allergy_test: B4 acceptance-gate part only (warning text is Step 7 / A11).
+    r = await book41('allergy_test');
+    check('§41 allergy_test without order/consent -> 400 (high-risk)', r.status === 400, JSON.stringify(r.json)?.slice(0, 200));
+    r = await book41('allergy_test', { ...(await highRiskExtras(patientToken2, 'allergy_test')) });
+    check('§41 allergy_test with order + consent -> 201, 450 EGP', r.status === 201 && r.json?.amountEgp === 450 && r.json?.doctorOrderDocumentId === orderDocIds[patientToken2], JSON.stringify(r.json)?.slice(0, 200));
+    const bkAlg41 = r.json?.id;
+    r = await req('POST', `/api/bookings/${bkAlg41}/accept`, { token: asst41.token });
+    check('§41 assistant accepting allergy_test -> 403 high-risk', r.status === 403 && /Nursing assistants cannot/.test(r.json?.message || ''), JSON.stringify(r.json)?.slice(0, 200));
+
+    // A12 — tourist IV: order + consent at booking, nurse-only at accept.
+    r = await bookTourist41('tourist_iv');
+    check('§41 (e) tourist_iv without order/consent -> 400 explicit_consent_required', r.status === 400 && r.json?.error === 'explicit_consent_required', JSON.stringify(r.json)?.slice(0, 200));
+    r = await bookTourist41('tourist_iv', { ...(await consentFieldsFor('tourist_iv')) });
+    check('§41 tourist_iv with consent but no order -> 400 doctor order', r.status === 400 && /doctor order/i.test(r.json?.message || ''), JSON.stringify(r.json)?.slice(0, 200));
+    r = await bookTourist41('tourist_iv', { ...(await highRiskExtras(patientToken2, 'tourist_iv')) });
+    check('§41 tourist_iv with order + consent -> 201, riskLevel high', r.status === 201 && r.json?.riskLevel === 'high' && r.json?.kind === 'tourist' && r.json?.doctorOrderDocumentId === orderDocIds[patientToken2], JSON.stringify(r.json)?.slice(0, 300));
+    const bkTiv41 = r.json?.id;
+    r = await req('POST', `/api/bookings/${bkTiv41}/accept`, { token: asst41.token });
+    check('§41 (d) assistant (English badge) accepting tourist_iv -> 403 nurse-only', r.status === 403 && /Nursing assistants cannot/.test(r.json?.message || ''), JSON.stringify(r.json)?.slice(0, 200));
+    r = await req('POST', `/api/bookings/${bkTiv41}/accept`, { token: nurse41.token });
+    check('§41 nurse (English badge) accepting tourist_iv -> 200', r.status === 200 && r.json?.status === 'accepted', JSON.stringify(r.json)?.slice(0, 200));
+  }
+
+  // --- §42 v2.1.16 step 2 (audit A3 + A4): high-risk gates on monthly
+  // packages and post-operative care — doctor-order document reference
+  // (doctorOrderDocumentId) + recorded explicit consent before quote /
+  // booking, triage rejection on postop, and the safety checklist on
+  // every high-risk package day and on postop completion.
+  {
+    console.log('\n[§42 v2.1.16 step 2: package + postop high-risk gates]');
+    // Catalog + web mirrors (prices unchanged).
+    r = await req('GET', '/api/bootstrap');
+    const svc42 = (code) => (r.json?.services || []).find((s) => s.code === code);
+    check('§42 bootstrap postop is high-risk (800 unchanged)', svc42('postop')?.riskLevel === 'high' && svc42('postop')?.price_egp === 800, JSON.stringify(svc42('postop')));
+    const webJs42 = fs.readFileSync(path.join(__dirname, '..', '..', 'web', 'app.js'), 'utf8');
+    check('§42 web fallback marks postop high-risk (800 unchanged)', webJs42.includes('{ id: "postop",      icon: "🏥", price: 800, riskLevel: "high",'), 'web postop risk drift');
+    check('§42 web postop form reuses the shared triage component', webJs42.includes('function triageSectionHTML()') && webJs42.includes('${triageSectionHTML()}') && webJs42.includes('id="poConsent"') && webJs42.includes('orderDocUploadHTML("po")'), 'postop triage/consent/order fields missing');
+    check('§42 web package form has high-risk order + consent fields', webJs42.includes('orderDocUploadHTML("pkg")') && webJs42.includes('id="pkgConsent"') && webJs42.includes('pkgHighRiskFieldsChanged'), 'package high-risk fields missing');
+
+    const pkgReq42 = async (body) => req('POST', '/api/package-requests', { token: patientToken2, body: { ...TERMS, healthDataConsent: true, patientName: 'Package Gate Test', packageType: 'package_technician_12', condition: 'Needs daily catheter care', conditionItems: ['post_surgery'], diagnosis: 'Post surgery', treatment: 'Antibiotics', needs: ['mobility', 'wound_care'], startDate: TODAY, address: 'Quseir, Corniche St 12', distanceKm: 3, notes: '', ...body } });
+    const postop42 = async (extra = {}) => req('POST', '/api/postop', { token: patientToken2, body: { ...TERMS,
+      patientName: 'Postop Gate Test', surgeryType: 'Appendectomy', paymentMethod: 'cash_receipt',
+      distanceKm: 2, respectCharterAccepted: true, ...extra,
+    } });
+
+    // A3 — package request gates.
+    r = await pkgReq42({ needs: ['mobility', 'catheter'] });
+    check('§42 (a) package with catheter, no order/consent -> 400', r.status === 400 && /doctorOrderDocumentId/.test(r.json?.message || ''), JSON.stringify(r.json)?.slice(0, 200));
+    r = await pkgReq42({ needs: ['iv'] });
+    check('§42 (a2) package with iv needs, no order/consent -> 400', r.status === 400 && /doctorOrderDocumentId/.test(r.json?.message || ''), JSON.stringify(r.json)?.slice(0, 200));
+    r = await pkgReq42({ packageType: 'package_specialist_12' });
+    check('§42 (a3) specialist package without order/consent -> 400', r.status === 400 && /doctorOrderDocumentId/.test(r.json?.message || ''), JSON.stringify(r.json)?.slice(0, 200));
+    r = await pkgReq42({ needs: ['mobility', 'catheter'], doctorOrderDocumentId: orderDocIds[patientToken2], doctorOrderDate: '2026-12-01', doctorOrderDoctorLicense: 'LIC-DR-12345' });
+    check('§42 (a4) package with catheter + order doc but no consent -> 400', r.status === 400 && /consentGiven/.test(r.json?.message || ''), JSON.stringify(r.json)?.slice(0, 200));
+    r = await pkgReq42({ needs: ['mobility', 'catheter'], ...(await highRiskExtras(patientToken2, 'package')) });
+    check('§42 (b) package with catheter + order doc + consent -> 201, high-risk recorded', r.status === 201 && r.json?.doctorOrderDocumentId === orderDocIds[patientToken2] && r.json?.consent?.given === true && r.json?.consent?.textVersion === '1.1' && r.json?.consent?.risksShown === 'package' && r.json?.highRiskPackage === true, JSON.stringify(r.json)?.slice(0, 300));
+    const pkrHigh42 = r.json?.id;
+    r = await pkgReq42({ packageType: 'package_specialist_12', ...(await highRiskExtras(patientToken2, 'package')) });
+    check('§42 (b2) specialist package + order doc + consent -> 201, high-risk recorded', r.status === 201 && r.json?.doctorOrderDocumentId === orderDocIds[patientToken2] && r.json?.highRiskPackage === true, JSON.stringify(r.json)?.slice(0, 200));
+    r = await pkgReq42({});
+    check('§42 (c) package without catheter/iv/specialist -> 201, no gates', r.status === 201 && r.json?.highRiskPackage === false && r.json?.doctorOrderDocumentId == null && r.json?.consent == null, JSON.stringify(r.json)?.slice(0, 200));
+
+    // A4 — postop gates.
+    r = await postop42({ triage: { dangerSigns: ['chest_pain'] }, ...(await highRiskExtras(patientToken2, 'postop')) });
+    check('§42 (d) postop with triage danger signs -> 422 emergency_triage', r.status === 422 && r.json?.error === 'emergency_triage' && (r.json?.danger_signs || []).includes('chest_pain'), JSON.stringify(r.json)?.slice(0, 200));
+    r = await postop42({ triage: { dangerSigns: [] }, ...(await consentFieldsFor('postop')) });
+    check('§42 (e) postop without surgeon order doc -> 400', r.status === 400 && /doctorOrderDocumentId/.test(r.json?.message || ''), JSON.stringify(r.json)?.slice(0, 200));
+    r = await postop42({ triage: { dangerSigns: [] }, doctorOrderDocumentId: 'doc-42-postop' });
+    check('§42 (f) postop without high-risk consent -> 400 explicit_consent_required', r.status === 400 && r.json?.error === 'explicit_consent_required', JSON.stringify(r.json)?.slice(0, 200));
+    r = await postop42({ triage: { dangerSigns: [] }, ...(await highRiskExtras(patientToken2, 'postop')) });
+    check('§42 (g) postop with triage clear + order doc + consent -> 201, high-risk, 800', r.status === 201 && r.json?.amountEgp === 800 && r.json?.kind === 'postop' && r.json?.riskLevel === 'high' && r.json?.doctorOrderDocumentId === orderDocIds[patientToken2] && r.json?.consent?.given === true && r.json?.consent?.textVersion === '1.1', JSON.stringify(r.json)?.slice(0, 300));
+    const bkPostop42 = r.json?.id;
+
+    // Fixtures: fresh nurse + assistant (distinct xff — see §41).
+    const nurse42 = await registerProvider('01041520071', 'nurse', { xff: '10.52.0.1' });
+    check('§42 nurse registered', nurse42.regStatus === 201, JSON.stringify(nurse42.reg?.json)?.slice(0, 200));
+    const nurseInt42 = await answerInterview(nurse42.token, 'all-correct');
+    check('§42 nurse passes interview', nurseInt42.submit?.status === 200 && nurseInt42.submit?.json?.status === 'passed', JSON.stringify(nurseInt42.submit?.json));
+    const verNurse42 = await verifyProvider(nurse42.token, nurse42.providerId, '01041520071', 'nurse');
+    r = verNurse42.ver;
+    check('§42 admin verifies nurse', verNurse42.docs.ok === true && r?.status === 200 && r.json?.status === 'verified', JSON.stringify(r.json)?.slice(0, 200));
+    const asst42 = await registerProvider('01041520072', 'assistant', { xff: '10.52.0.2' });
+    check('§42 assistant registered', asst42.regStatus === 201, JSON.stringify(asst42.reg?.json)?.slice(0, 200));
+    const asstInt42 = await answerInterview(asst42.token, 'all-correct');
+    check('§42 assistant passes interview', asstInt42.submit?.status === 200 && asstInt42.submit?.json?.status === 'passed', JSON.stringify(asstInt42.submit?.json));
+    const verAsst42 = await verifyProvider(asst42.token, asst42.providerId, '01041520072', 'assistant');
+    r = verAsst42.ver;
+    check('§42 admin verifies assistant', verAsst42.docs.ok === true && r?.status === 200 && r.json?.status === 'verified', JSON.stringify(r.json)?.slice(0, 200));
+
+    // The 'doctor_order' document kind exists, so the reference can exist.
+    const DOC_JPEG42 = 'data:image/jpeg;base64,' + Buffer.from('fake-doctor-order-bytes').toString('base64');
+    r = await req('POST', '/api/me/documents', { token: nurse42.token, body: { kind: 'doctor_order', name: 'doctor-order.jpg', data: DOC_JPEG42 } });
+    check('§42 provider can upload a doctor_order document (201)', r.status === 201 && r.json?.document?.kind === 'doctor_order' && !!r.json?.document?.id, JSON.stringify(r.json)?.slice(0, 200));
+
+    // Quote-time gate: raising an assistant request to specialist in the
+    // quote is blocked without an order doc + consent on the request.
+    r = await pkgReq42({ packageType: 'package_assistant_12' });
+    const pkrRaise42 = r.json?.id;
+    check('§42 (h) assistant request created -> 201', r.status === 201, JSON.stringify(r.json)?.slice(0, 200));
+    r = await req('POST', `/api/admin/package-requests/${pkrRaise42}/quote`, { token: adminToken, body: { packageType: 'package_specialist_12', finalPriceEgp: 17200, providerId: 'prov_demo_pro', extraDaysOption: 'none' } });
+    check('§42 (h) quote raising to specialist without order/consent -> 400', r.status === 400 && /doctorOrderDocumentId/.test(r.json?.message || ''), JSON.stringify(r.json)?.slice(0, 200));
+
+    // Full high-risk package flow: quote -> accept -> package-day gates.
+    r = await req('POST', `/api/admin/package-requests/${pkrHigh42}/quote`, { token: adminToken, body: { finalPriceEgp: 12600, providerId: nurse42.providerId, extraDaysOption: 'none' } });
+    check('§42 (i) quote high-risk catheter package -> 200', r.status === 200 && r.json?.quote?.totalEgp === 12600, JSON.stringify(r.json?.quote));
+    r = await req('POST', `/api/package-requests/${pkrHigh42}/accept`, { token: patientToken2, body: { ...TERMS, paymentMethod: 'cash_receipt' } });
+    check('§42 (i) accept high-risk package -> 201, booking carries order doc + consent + highRiskPackage', r.status === 201 && r.json?.doctorOrderDocumentId === orderDocIds[patientToken2] && r.json?.consent?.given === true && r.json?.highRiskPackage === true && r.json?.riskLevel === 'high', JSON.stringify(r.json)?.slice(0, 300));
+    const pkgBk42 = r.json?.id;
+    r = await req('POST', `/api/bookings/${pkgBk42}/package-day`, { token: nurse42.token, body: { date: TODAY, type: 'regular' } });
+    check('§42 (i) high-risk package day without safety checklist -> 409', r.status === 409 && /safety checklist/i.test(r.json?.message || ''), JSON.stringify(r.json)?.slice(0, 200));
+    r = await req('POST', `/api/bookings/${pkgBk42}/package-day`, { token: nurse42.token, body: { date: TODAY, type: 'regular', safetyChecklist: { orderSeen: true, sterileTechnique: true, identityConfirmed: true, complicationCheck: true }, doctorOrderDocumentId: orderDocIds[patientToken2] } });
+    check('§42 (i) high-risk package day with safety checklist -> 200, checklist stored', r.status === 200 && r.json?.daysCompleted === 1 && (r.json?.daysLog || [])[0]?.safetyChecklist?.orderSeen === true, JSON.stringify(r.json?.daysLog));
+
+    // Postop is high-risk end to end: assistant cannot accept, and the
+    // completion needs the safety checklist like any high-risk visit.
+    r = await req('POST', `/api/bookings/${bkPostop42}/accept`, { token: asst42.token });
+    check('§42 (j) assistant accepting postop -> 403 high-risk', r.status === 403 && /High-risk services/.test(r.json?.message || ''), JSON.stringify(r.json)?.slice(0, 200));
+    r = await req('POST', `/api/bookings/${bkPostop42}/accept`, { token: nurse42.token });
+    check('§42 (j) nurse accepting postop -> 200', r.status === 200 && r.json?.status === 'accepted', JSON.stringify(r.json)?.slice(0, 200));
+    r = await req('POST', `/api/bookings/${bkPostop42}/vitals`, { token: nurse42.token, body: { bpSystolic: 120, bpDiastolic: 80, pulse: 78, glucose: 110, oxygen: 98, temp: 36.6 } });
+    check('§42 (j) postop vitals -> 200', r.status === 200, JSON.stringify(r.json)?.slice(0, 200));
+    r = await req('POST', `/api/bookings/${bkPostop42}/complete-provider`, { token: nurse42.token });
+    check('§42 (j) postop complete without safety checklist -> 409', r.status === 409 && /safety checklist/i.test(r.json?.message || ''), JSON.stringify(r.json)?.slice(0, 200));
+    r = await req('POST', `/api/bookings/${bkPostop42}/complete-provider`, { token: nurse42.token, body: { safetyChecklist: { orderSeen: true, sterileTechnique: true, identityConfirmed: true, complicationCheck: true }, doctorOrderSeen: true, doctorOrderDocumentId: orderDocIds[patientToken2] } });
+    check('§42 (j) postop complete with safety checklist -> 200', r.status === 200 && r.json?.status === 'provider_confirmed', JSON.stringify(r.json)?.slice(0, 200));
+  }
+
+  // --- §43 v2.1.16 step 3 (audit A2 + B1 + B2): uploaded doctor-order
+  // documents (existence-enforced), service-specific risk texts +
+  // hashed consent (v1.1), and the wound photo + verbatim checklist at
+  // completion.
+  {
+    console.log('\n[§43 v2.1.16 step 3: order docs, risk-text consent, wound photo]');
+    const bookStd43 = async (serviceCode, extra = {}) => req('POST', '/api/bookings', { token: patientToken2, body: { ...TERMS,
+      patientName: 'Step3 Test', serviceCode, paymentMethod: 'cash_receipt',
+      distanceKm: 2, respectCharterAccepted: true, triage: { dangerSigns: [] }, ...extra,
+    } });
+    const vitals43 = { bpSystolic: 120, bpDiastolic: 80, pulse: 78, glucose: 110, oxygen: 98, temp: 36.6 };
+
+    // Bootstrap: risk texts + hashes are the server source of truth.
+    r = await req('GET', '/api/bootstrap');
+    const hrc43 = r.json?.highRiskConsent;
+    check('§43 bootstrap highRiskConsent v1.1 with 15 risk texts + hashes', hrc43?.textVersion === '1.1' && hrc43?.risks && Object.keys(hrc43.risks).length === 15 && Object.values(hrc43.risks).every((x) => typeof x.ar === 'string' && x.ar.length > 20 && typeof x.en === 'string' && /^[0-9a-f]{16}$/.test(x.hash || '')), JSON.stringify(Object.keys(hrc43?.risks || {})));
+    check('§43 bootstrap dressing requires_wound_photo', (r.json?.services || []).find((s) => s.code === 'dressing')?.requires_wound_photo === true, JSON.stringify((r.json?.services || []).find((s) => s.code === 'dressing')));
+
+    // Web: step-3 helpers + forms.
+    const webJs43 = fs.readFileSync(path.join(__dirname, '..', '..', 'web', 'app.js'), 'utf8');
+    check('§43 web has risk-text + order-doc upload + consent helpers', webJs43.includes('function riskTextHTML') && webJs43.includes('function orderDocUploadHTML') && webJs43.includes('function consentFieldsFor') && webJs43.includes('uploadOrderDoc') && webJs43.includes('uploadWoundPhoto') && webJs43.includes('viewOrderDoc'), 'step-3 client helpers missing');
+    check('§43 web main form keeps free-text order (suture) + adds order upload + risk text', webJs43.includes('id="bkDoctorName"') && webJs43.includes('orderDocUploadHTML("bk")') && webJs43.includes('id="bkRiskText"'), 'main form order/risk fields missing');
+    check('§43 (release QA) hidden free-text order inputs are never required for high-risk (a hidden required input blocks native submit)', webJs43.includes('nameEl.required = serviceNeedsDoctorOrder(svc) && !highRisk') && webJs43.includes('numEl.required = serviceNeedsDoctorOrder(svc) && !highRisk'), 'free-text required flag not gated on highRisk');
+    check('§43 web NPWT form drops the photo-promise checkbox', !webJs43.includes('id="npChkPhoto"') && webJs43.includes('orderDocUploadHTML("np")'), 'npChkPhoto still present');
+    check('§43 web postop/package forms keep order-doc + consent ids', webJs43.includes('orderDocUploadHTML("po")') && webJs43.includes('orderDocUploadHTML("pkg")') && webJs43.includes('id="poConsent"') && webJs43.includes('id="pkgConsent"'), 'postop/package order/consent ids missing');
+    check('§43 web tourist form has high-risk order + consent fields', webJs43.includes('id="tuHighRiskFields"') && webJs43.includes('orderDocUploadHTML("tu")') && webJs43.includes('id="tuConsent"'), 'tourist high-risk fields missing');
+
+    // (c) Patient-side upload path.
+    r = await req('POST', '/api/me/documents', { token: patientToken2, body: { kind: 'doctor_order', name: 'order-43.jpg', data: ORDER_DOC_JPEG } });
+    check('§43 (c) patient uploads a doctor_order document -> 201', r.status === 201 && r.json?.document?.kind === 'doctor_order' && !!r.json?.document?.id, JSON.stringify(r.json)?.slice(0, 200));
+    r = await req('GET', '/api/me/documents', { token: patientToken2 });
+    check('§43 (c) patient lists own doctor_order documents', r.status === 200 && Array.isArray(r.json?.documents) && (r.json.documents || []).some((d) => d.kind === 'doctor_order'), JSON.stringify((r.json?.documents || []).map((d) => d.kind)));
+    r = await req('POST', '/api/me/documents', { token: patientToken2, body: { kind: 'certificate', name: 'cert.jpg', data: ORDER_DOC_JPEG } });
+    check('§43 (c) patient uploading a pre-registration certificate -> 201 (v2.1.16: stored on the user record until registration moves it)', r.status === 201 && r.json?.document?.kind === 'certificate' && !!r.json?.document?.id, JSON.stringify(r.json)?.slice(0, 200));
+
+    // (a) Made-up document id is rejected even with valid consent.
+    r = await bookStd43('catheter_insert', { doctorOrderDocumentId: 'doc-made-up-43', doctorOrderDate: '2026-12-01', doctorOrderDoctorLicense: 'LIC-DR-12345', ...(await consentFieldsFor('catheter_insert')) });
+    check('§43 (a) high-risk booking with made-up doctorOrderDocumentId -> 400', r.status === 400 && /doctorOrderDocumentId/.test(r.json?.message || ''), JSON.stringify(r.json)?.slice(0, 200));
+    // (d) Wrong hash / stale version are rejected.
+    r = await bookStd43('catheter_insert', { ...(await highRiskExtras(patientToken2, 'catheter_insert')), consentTextHash: 'deadbeefdeadbeef' });
+    check('§43 (d1) consent with wrong textHash -> 400 explicit_consent_required', r.status === 400 && r.json?.error === 'explicit_consent_required', JSON.stringify(r.json)?.slice(0, 200));
+    r = await bookStd43('catheter_insert', { ...(await highRiskExtras(patientToken2, 'catheter_insert')), consentTextVersion: '1.0' });
+    check('§43 (d2) consent with stale textVersion 1.0 -> 400 explicit_consent_required', r.status === 400 && r.json?.error === 'explicit_consent_required', JSON.stringify(r.json)?.slice(0, 200));
+    // (b) + (e) Real uploaded document + correct hash -> accepted.
+    r = await bookStd43('catheter_insert', { ...(await highRiskExtras(patientToken2, 'catheter_insert')) });
+    check('§43 (b) high-risk booking with real uploaded order doc -> 201, doc id/date/licence stored', r.status === 201 && r.json?.doctorOrderDocumentId === orderDocIds[patientToken2] && r.json?.doctorOrderDate === '2026-12-01' && r.json?.doctorOrderDoctorLicense === 'LIC-DR-12345', JSON.stringify(r.json)?.slice(0, 300));
+    const bkCath43 = r.json?.id;
+    check('§43 (e) consent stored with textVersion/textHash/risksShown', r.json?.consent?.given === true && r.json?.consent?.textVersion === '1.1' && r.json?.consent?.textHash === (await consentFieldsFor('catheter_insert')).consentTextHash && r.json?.consent?.risksShown === 'catheter_insert' && !!r.json?.consent?.at, JSON.stringify(r.json?.consent));
+
+    // The assigned provider reads the order document WITH content.
+    r = await req('POST', `/api/bookings/${bkCath43}/accept`, { token: provToken });
+    check('§43 catheter accept -> 200', r.status === 200 && r.json?.status === 'accepted', JSON.stringify(r.json)?.slice(0, 200));
+    r = await req('GET', `/api/bookings/${bkCath43}/doctor-order`, { token: provToken });
+    check('§43 assigned provider reads the order document WITH content -> 200', r.status === 200 && typeof r.json?.data === 'string' && r.json.data.indexOf('data:image/jpeg;base64,') === 0 && r.json?.orderDate === '2026-12-01' && r.json?.doctorLicense === 'LIC-DR-12345', JSON.stringify({ name: r.json?.name, orderDate: r.json?.orderDate, doctorLicense: r.json?.doctorLicense, dataHead: (r.json?.data || '').slice(0, 30) }));
+    r = await req('GET', `/api/bookings/${bkCath43}/doctor-order`, { token: patientToken2 });
+    check('§43 booking patient reads own order document -> 200', r.status === 200 && typeof r.json?.data === 'string', JSON.stringify(r.json)?.slice(0, 100));
+
+    // (f) + (g) + (g2) NPWT completion: wound photo + verbatim checklist.
+    r = await req('POST', '/api/npwt/bookings', { token: patientToken2, body: { ...TERMS, patientName: 'NPWT 43', paymentMethod: 'cash_receipt', days: 14, kitPrice: 300, distanceKm: 2, respectCharterAccepted: true, triage: { dangerSigns: [] }, ...(await highRiskExtras(patientToken2, 'npwt')), safetyChecklist: { foamCountConfirmed: true, bleedingChecked: true, canisterChecked: true } } });
+    check('§43 NPWT booking -> 201', r.status === 201 && r.json?.kind === 'npwt', JSON.stringify(r.json)?.slice(0, 200));
+    const bkNpwt43 = r.json?.id;
+    r = await req('POST', `/api/bookings/${bkNpwt43}/accept`, { token: provToken });
+    check('§43 NPWT accept -> 200', r.status === 200 && r.json?.status === 'accepted', JSON.stringify(r.json)?.slice(0, 200));
+    await req('POST', `/api/bookings/${bkNpwt43}/vitals`, { token: provToken, body: vitals43 });
+    const fullChk43 = { orderSeen: true, sterileTechnique: true, identityConfirmed: true, complicationCheck: true };
+    const orderTie43 = { doctorOrderSeen: true, doctorOrderDocumentId: orderDocIds[patientToken2] };
+    r = await req('POST', `/api/bookings/${bkNpwt43}/complete-provider`, { token: provToken, body: { safetyChecklist: fullChk43, ...orderTie43 } });
+    check('§43 (f) NPWT completion without wound photo -> 409', r.status === 409 && /wound photo/i.test(r.json?.message || ''), JSON.stringify(r.json)?.slice(0, 200));
+    const photo43 = await woundPhotoIdFor(provToken);
+    // §43 tail rebuilt 2026-12-10 from the step record (truncation loss).
+    // (g2) One checklist item false -> 409, and the failed attempt is
+    // stored VERBATIM (the false survives — never rewritten all-true).
+    const partialChk43 = { orderSeen: true, sterileTechnique: true, identityConfirmed: true, complicationCheck: false };
+    r = await req('POST', `/api/bookings/${bkNpwt43}/complete-provider`, { token: provToken, body: { safetyChecklist: partialChk43, ...orderTie43, woundPhotoDocumentId: photo43 } });
+    check('§43 (g2) NPWT completion with one checklist item false -> 409', r.status === 409 && /safety checklist/i.test(r.json?.message || ''), JSON.stringify(r.json)?.slice(0, 200));
+    r = await req('GET', `/api/bookings/${bkNpwt43}`, { token: provToken });
+    check('§43 (g2) failed completion stored the checklist VERBATIM (false survives)', r.status === 200 && r.json?.safetyChecklist?.complicationCheck === false && r.json?.safetyChecklist?.orderSeen === true && r.json?.safetyChecklist?.sterileTechnique === true && r.json?.safetyChecklist?.identityConfirmed === true, JSON.stringify(r.json?.safetyChecklist));
+    // (g) Full checklist + wound photo + the stored order doc -> 200.
+    r = await req('POST', `/api/bookings/${bkNpwt43}/complete-provider`, { token: provToken, body: { safetyChecklist: fullChk43, ...orderTie43, woundPhotoDocumentId: photo43 } });
+    check('§43 (g) NPWT completion with wound photo + order doc -> 200', r.status === 200 && r.json?.status === 'provider_confirmed', JSON.stringify(r.json)?.slice(0, 200));
+    r = await req('GET', `/api/bookings/${bkNpwt43}`, { token: provToken });
+    check('§43 (g) completed NPWT stored checklist all-true + wound photo id', r.status === 200 && ['orderSeen', 'sterileTechnique', 'identityConfirmed', 'complicationCheck'].every((k) => r.json?.safetyChecklist?.[k] === true) && r.json?.woundPhotoDocumentId === photo43, JSON.stringify({ chk: r.json?.safetyChecklist, photo: r.json?.woundPhotoDocumentId }));
+    // Dressing: standard risk, but a wound photo is still required at
+    // completion (catalog requires_wound_photo).
+    r = await bookStd43('dressing', { doctorOrderDocumentId: orderDocIds[patientToken2], doctorOrderDate: '2026-12-01', doctorOrderDoctorLicense: 'LIC-DR-12345' });
+    check('§43 dressing booking -> 201', r.status === 201 && r.json?.serviceCode === 'dressing', JSON.stringify(r.json)?.slice(0, 200));
+    const bkDress43 = r.json?.id;
+    r = await req('POST', `/api/bookings/${bkDress43}/accept`, { token: provToken });
+    check('§43 dressing accept -> 200', r.status === 200 && r.json?.status === 'accepted', JSON.stringify(r.json)?.slice(0, 200));
+    await req('POST', `/api/bookings/${bkDress43}/vitals`, { token: provToken, body: vitals43 });
+    r = await req('POST', `/api/bookings/${bkDress43}/complete-provider`, { token: provToken, body: {} });
+    check('§43 dressing completion without wound photo -> 409', r.status === 409 && /wound photo/i.test(r.json?.message || ''), JSON.stringify(r.json)?.slice(0, 200));
+    r = await req('POST', `/api/bookings/${bkDress43}/complete-provider`, { token: provToken, body: { woundPhotoDocumentId: photo43 } });
+    check('§43 dressing completion with wound photo -> 200', r.status === 200 && r.json?.status === 'provider_confirmed', JSON.stringify(r.json)?.slice(0, 200));
+    // (h) tourist_iv via the tourist path: uploaded order doc + consent.
+    r = await req('POST', '/api/tourist-bookings', { token: patientToken2, body: { ...TERMS, patientName: 'Tourist IV 43', serviceCode: 'tourist_iv', currency: 'usd', hotelId: 'h10', urgent: false, paymentMethod: 'cash_receipt', respectCharterAccepted: true, triage: { dangerSigns: [] }, ...(await highRiskExtras(patientToken2, 'tourist_iv')) } });
+    check('§43 (h) tourist_iv via tourist path with uploaded order doc + consent -> 201', r.status === 201 && r.json?.serviceCode === 'tourist_iv' && r.json?.doctorOrderDocumentId === orderDocIds[patientToken2] && r.json?.consent?.given === true, JSON.stringify(r.json)?.slice(0, 300));
+  }
+
+  // --- §44 v2.1.16 step 4 (audit A5 + A15 + A6): escrow removed, terms 1.1, privacy policy ---
+  // Rebuilt 2026-12-10 from the step record (truncation loss).
+  {
+    console.log('\n[§44 v2.1.16 step 4: escrow removed, terms 1.1, privacy policy]');
+    const webJs44 = fs.readFileSync(path.join(__dirname, '..', '..', 'web', 'app.js'), 'utf8');
+    const termsHtml44 = fs.readFileSync(path.join(__dirname, '..', '..', 'web', 'terms.html'), 'utf8');
+    const privacyHtml44 = fs.readFileSync(path.join(__dirname, '..', '..', 'web', 'privacy.html'), 'utf8');
+    const XFF44 = '10.44.1.1';
+    // The audit-mandated NEGATED cash sentence is the only tolerated
+    // "money held" wording — strip it (AR + EN forms) before asserting
+    // no escrow / money-held promise remains anywhere.
+    const stripNegatedCash44 = (s) => String(s || '')
+      .split('تدفع كاش لمقدم الرعاية عند الزيارة بإيصال — لا يوجد مبلغ محفوظ في التطبيق.').join('')
+      .split('تدفع كاش عند الزيارة بإيصال — لا يوجد مبلغ محفوظ في التطبيق').join('')
+      .split('Pay cash at the visit with a receipt — no money is held in the app.').join('')
+      .split('pay the provider in cash at the visit, with a receipt — no money is held in the app').join('');
+    const noMoneyHeld44 = (s) => {
+      const t = stripNegatedCash44(s);
+      return !/escrow/i.test(t) && !t.includes('إسكرو') && !t.includes('المبلغ المحفوظ') && !t.includes('مبلغ محفوظ') && !t.includes('أموالك محفوظة');
+    };
+
+    // (a) Terms 1.1.
+    r = await req('GET', '/api/terms');
+    const termsAr44 = r.json?.textAr || '';
+    const termsEn44 = r.json?.textEn || '';
+    check('§44 (a) GET /api/terms -> version 1.1, updated 2026-11-29', r.status === 200 && r.json?.version === '1.1' && r.json?.updatedAt === '2026-11-29', JSON.stringify({ version: r.json?.version, updatedAt: r.json?.updatedAt }));
+    check('§44 (a) terms AR header is 1.1, 29 نوفمبر 2026', termsAr44.includes('الإصدار 1.1، 29 نوفمبر 2026'), termsAr44.slice(0, 120));
+    check('§44 (a) terms EN header is 1.1, 29 November 2026', termsEn44.includes('Version 1.1, 29 November 2026'), termsEn44.slice(0, 120));
+    check('§44 (a) terms §4 carries the cash + InstaPay + 3-day refund wording', termsAr44.includes('تدفع كاش لمقدم الرعاية عند الزيارة بإيصال — لا يوجد مبلغ محفوظ في التطبيق.') && termsAr44.includes('تحوّل عبر InstaPay إلى رقم الدفع المعلن') && termsAr44.includes('يُراجَع طلب الاسترداد خلال 3 أيام عمل'), '§4 wording drift');
+    check('§44 (a) terms carry the new §13/§14 clauses (health data, 5 years, governing law, telemedicine, no licence)', termsAr44.includes('13) البيانات الصحية والخصوصية') && termsAr44.includes('5 سنوات') && termsAr44.includes('14) القانون الحاكم') && termsAr44.includes('للقانون المصري') && termsAr44.includes('استشارة الفيديو تعريفية فقط') && termsAr44.includes('لا تحمل ترخيصًا طبيًا'), '§13/§14 drift');
+
+    // (b) No escrow / money-held promise anywhere (negated cash sentence
+    // tolerated; the old §6 "يسترد المبلغ المحفوظ كاملًا" must be gone).
+    check('§44 (b) served terms text has no escrow / money-held promise', noMoneyHeld44(termsAr44) && noMoneyHeld44(termsEn44), 'escrow wording in served terms');
+    r = await req('GET', '/api/bootstrap');
+    check('§44 (b) served bootstrap has no escrow / money-held wording', noMoneyHeld44(JSON.stringify(r.json || {})), 'escrow wording in bootstrap');
+    check('§44 (b) web/app.js has no escrow / money-held promise', noMoneyHeld44(webJs44), 'escrow wording in web/app.js');
+    check('§44 (b) terms no longer promise a full refund of money held (§6 "يسترد المبلغ المحفوظ كاملًا" gone)', !termsAr44.includes('يسترد المبلغ المحفوظ كاملًا') && !termsEn44.includes('the held amount in full') && !webJs44.includes('يسترد المبلغ المحفوظ كاملًا'), 'old §6 refund promise still present');
+
+    // (c) Registration requires the separate health-data consent.
+    r = await req('POST', '/api/auth/register', { xff: XFF44, body: { phone: '01044000001', password: 'secret1', terms: TERMS } });
+    check('§44 (c) register without health-data consent -> 400', r.status === 400 && r.json?.error === 'health_data_consent_required', JSON.stringify(r.json)?.slice(0, 200));
+    r = await req('POST', '/api/auth/register', { xff: XFF44, body: { phone: '01044000002', password: 'secret1', terms: TERMS, healthDataConsent: true } });
+    check('§44 (c) register with health-data consent -> 201', r.status === 201 && !!r.json?.token, JSON.stringify(r.json)?.slice(0, 200));
+    const data44c = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
+    check('§44 (c) health-data consent stored on the user record', data44c?.users?.['01044000002']?.healthDataConsent?.given === true && !!data44c.users['01044000002'].healthDataConsent?.at, JSON.stringify(data44c?.users?.['01044000002']?.healthDataConsent));
+
+    // (d) Package requests require the same consent, stored on the request.
+    const today44 = new Date().toISOString().slice(0, 10);
+    const pkgReq44 = async (body) => req('POST', '/api/package-requests', { token: patientToken2, body: { ...TERMS, patientName: 'Package Patient 44', packageType: 'package_technician_12', condition: 'After hip surgery, needs daily care', conditionItems: ['post_surgery'], diagnosis: 'Post hip replacement', treatment: 'Painkillers + antibiotics', needs: ['mobility', 'wound_care'], startDate: today44, address: 'Quseir, Corniche St 12', distanceKm: 3, notes: '', ...body } });
+    r = await pkgReq44({ healthDataConsent: false });
+    check('§44 (d) package request without health-data consent -> 400', r.status === 400 && r.json?.error === 'health_data_consent_required', JSON.stringify(r.json)?.slice(0, 200));
+    r = await pkgReq44({ healthDataConsent: true });
+    check('§44 (d) package request with health-data consent -> 201, consent stored', r.status === 201 && r.json?.healthDataConsent?.given === true && !!r.json?.healthDataConsent?.at, JSON.stringify(r.json?.healthDataConsent));
+
+    // (e) InstaPay booking + the cancel note (3 working days, same number).
+    r = await req('POST', '/api/bookings', { token: patientToken2, body: { ...TERMS, patientName: 'InstaPay Patient 44', serviceCode: 'standard', paymentMethod: 'instapay', receiptImage: RECEIPT_JPEG, distanceKm: 2, respectCharterAccepted: true, triage: { dangerSigns: [] } } });
+    check('§44 (e) InstaPay booking created -> 201', r.status === 201 && r.json?.paymentMethod === 'instapay', JSON.stringify(r.json)?.slice(0, 200));
+    const bkInsta44 = r.json?.id;
+    r = await req('POST', `/api/bookings/${bkInsta44}/cancel`, { token: patientToken2 });
+    check('§44 (e) cancel note mentions the 3-working-day review + same-number transfer', r.status === 200 && String(r.json?.note || '').includes('3 أيام عمل') && String(r.json?.note || '').includes('نفس الرقم'), JSON.stringify(r.json?.note));
+
+    // (f) Privacy policy page + links.
+    check('§44 (f) privacy.html exists', fs.existsSync(path.join(__dirname, '..', '..', 'web', 'privacy.html')) && privacyHtml44.length > 500, `privacy.html length=${privacyHtml44.length}`);
+    check('§44 (f) privacy policy discloses Railway servers outside Egypt', privacyHtml44.includes('Railway') && privacyHtml44.includes('خارج مصر'), 'Railway/outside-Egypt disclosure missing');
+    check('§44 (f) privacy policy justifies the passport-number field', privacyHtml44.includes('جواز سفر') && privacyHtml44.includes('لتحديد هوية السائح'), 'passport justification missing');
+    check('§44 (f) privacy policy states the 5-year retention', privacyHtml44.includes('5 سنوات'), '5-year retention missing');
+    check('§44 (f) web/app.js links privacy.html from registration + booking + terms', (webJs44.match(/href="privacy\.html"/g) || []).length >= 3 && webJs44.includes('regHealthConsent') && webJs44.includes('pkgHealthConsent') && termsHtml44.includes('href="privacy.html"'), `privacy links=${(webJs44.match(/href="privacy\.html"/g) || []).length}`);
+  }
+
+  // --- §45 v2.1.16 step 5 (audit A7 + A8 + A9): intermediary, video removed, visit summary ---
+  // Rebuilt 2026-12-10 from the step record (truncation loss).
+  {
+    console.log('\n[§45 v2.1.16 step 5: intermediary, video removed, visit summary]');
+    const webJs45 = fs.readFileSync(path.join(__dirname, '..', '..', 'web', 'app.js'), 'utf8');
+    const termsHtml45 = fs.readFileSync(path.join(__dirname, '..', '..', 'web', 'terms.html'), 'utf8');
+    const indexHtml45 = fs.readFileSync(path.join(__dirname, '..', '..', 'web', 'index.html'), 'utf8');
+    const INTERMEDIARY_AR45 = 'شفاء كير وسيط تقني يربطك بمقدم رعاية مستقل؛ العقد الطبي بينك وبين مقدم الخدمة، والتطبيق لا يقدّم الخدمة الطبية بنفسه.';
+    const INTERMEDIARY_EN45 = 'Shifa Care is a technical intermediary connecting you with an independent care provider; the medical contract is between you and the provider, and the app does not itself provide the medical service.';
+
+    // (a) Video consultation is not bookable, but stays in the catalog.
+    r = await req('POST', '/api/bookings', { token: patientToken2, body: { ...TERMS, patientName: 'Video Patient 45', serviceCode: 'video', paymentMethod: 'cash_receipt', distanceKm: 2, respectCharterAccepted: true, triage: { dangerSigns: [] } } });
+    check('§45 (a) booking video -> 400, not available', r.status === 400 && /غير متاحة/.test(r.json?.message || ''), JSON.stringify(r.json)?.slice(0, 200));
+    r = await req('GET', '/api/bootstrap');
+    const videoSvc45 = (r.json?.services || []).find((s) => s.code === 'video');
+    check('§45 (a2) bootstrap keeps the video catalog entry (450, doctor)', !!videoSvc45 && videoSvc45.price_egp === 450 && videoSvc45.category === 'doctor', JSON.stringify(videoSvc45));
+
+    // (b) Intermediary clause: served terms + home screen.
+    r = await req('GET', '/api/terms');
+    check('§45 (b) GET /api/terms carries the intermediary clause', r.status === 200 && (r.json?.textAr || '').includes('وسيط تقني') && (r.json?.textAr || '').includes('لا يقدّم الخدمة الطبية بنفسه'), 'intermediary clause missing from served terms');
+    check('§45 (b) home screen shows the intermediary sentence under homeIntro', webJs45.includes('<p>${t("homeIntro")}</p>') && webJs45.includes('${t("intermediaryNote")}') && webJs45.indexOf('${t("homeIntro")}') < webJs45.indexOf('${t("intermediaryNote")}'), 'intermediary sentence not under homeIntro');
+    check('§45 (b) intermediary sentence present in both AR and EN strings', webJs45.includes(INTERMEDIARY_AR45) && webJs45.includes(INTERMEDIARY_EN45), 'intermediary sentence missing in one language');
+
+    // (e) Both fallback terms texts carry the verbatim intermediary sentence.
+    check('§45 (e) both fallback terms texts carry the verbatim intermediary sentence', webJs45.includes(INTERMEDIARY_AR45) && termsHtml45.includes(INTERMEDIARY_AR45), 'verbatim intermediary sentence missing from a fallback');
+
+    // (d) The app no longer presents itself as the care provider.
+    check('§45 (d) appTag/homeSub/meta no longer say "رعاية طبية منزلية" as the app providing care', !webJs45.includes('رعاية طبية منزلية') && !indexHtml45.includes('رعاية طبية منزلية'), 'old "رعاية طبية منزلية" wording still present');
+    check('§45 (d) new wording connects users with independent providers', webJs45.includes('يربطك بمقدمي رعاية منزلية مستقلين') && webJs45.includes('Connects you with independent home-care providers'), 'intermediary wording missing');
+    check('§45 (d2) client pickers filter video out; doctors page shows it as coming soon', webJs45.includes('services().filter((s) => s.id !== "video")') && webJs45.includes('videoSoon') && webJs45.includes('استشارة الفيديو قريبًا'), 'video picker/coming-soon handling missing');
+
+    // (c) Tourist booking + visit-summary insurance report (with a
+    // verified, English-tested nurse assigned, so the provider flag is
+    // populated and can be checked).
+    const p45 = await registerProvider('01045000001', 'nurse', { xff: '10.45.0.1' });
+    await answerInterview(p45.token, 'all-correct');
+    await answerLanguageTest(p45.token, 'en', 'all-correct');
+    await verifyProvider(p45.token, p45.providerId, p45.phone, 'nurse');
+    r = await req('POST', '/api/tourist-bookings', { token: patientToken2, body: { ...TERMS, patientName: 'Tourist Test 45', serviceCode: 'tourist_nurse', currency: 'usd', hotelId: 'h10', urgent: false, paymentMethod: 'cash_receipt', respectCharterAccepted: true, triage: { dangerSigns: [] } } });
+    check('§45 (c) tourist booking created -> 201', r.status === 201 && r.json?.serviceCode === 'tourist_nurse', JSON.stringify(r.json)?.slice(0, 200));
+    const tb45 = r.json?.id;
+    await req('POST', `/api/bookings/${tb45}/accept`, { token: p45.token });
+    r = await req('GET', `/api/bookings/${tb45}/insurance-report?lang=en`, { token: patientToken2 });
+    const rep45 = r.json || {};
+    check('§45 (c) report is a visit summary with invoice', r.status === 200 && rep45.reportType === 'visit_summary' && !!rep45.invoice && rep45.invoice.total != null, JSON.stringify(rep45)?.slice(0, 300));
+    check('§45 (c) report has no stamped wording', !/stamp/i.test(JSON.stringify(rep45)) && !JSON.stringify(rep45).includes('مختوم'), 'stamped wording present');
+    check('§45 (c) report has no diagnosis field or fallback content', !('diagnosis' in rep45) && !JSON.stringify(rep45).includes('See treatment notes'), 'diagnosis present');
+    check('§45 (c) report has no "signature on file" claim', rep45.signature === null && !JSON.stringify(rep45).includes('signature on file'), 'signature claim present');
+    check('§45 (c) provider flag does not imply a registry check', rep45.provider?.registrationStatus === 'verified' && !('licenseVerified' in (rep45.provider || {})), JSON.stringify(rep45.provider));
+    check('§45 (c) report states it is not a medical certificate', String(rep45.notice || '').includes('not a medical certificate') && String(rep45.diagnosisNote || '').includes('not a medical certificate'), JSON.stringify({ notice: rep45.notice, diagnosisNote: rep45.diagnosisNote })?.slice(0, 300));
+    const htmlRes45 = await fetch(BASE + `/api/bookings/${tb45}/insurance-report?lang=en&format=html`, { headers: { Authorization: `Bearer ${patientToken2}`, Accept: 'text/html' } });
+    const html45 = await htmlRes45.text();
+    check('§45 (c2) HTML report says visit summary, no stamp/diagnosis section', htmlRes45.status === 200 && html45.includes('Visit summary') && !/stamp/i.test(html45) && !/<h2>Diagnosis<\/h2>/.test(html45), html45.slice(0, 200));
+    check('§45 (c3) client insurance card says visit summary, not a medical certificate', webJs45.includes('insuranceTitle: "ملخص الزيارة للتأمين"') && webJs45.includes('وهو ليس شهادة طبية') && !webJs45.includes('تقريرًا إلكترونيًا مختومًا'), 'insurance card wording drift');
+  }
+
+  // --- §46 v2.1.16 step 6 (audit A10 + B13 + B15): licence format, doctor specialty, two-admin role change, unproctored interview ---
+  // Rebuilt 2026-12-10 from the step record (truncation loss).
+  {
+    console.log('\n[§46 v2.1.16 step 6: licence format, doctor specialty, two-admin role change, unproctored interview]');
+    const webJs46 = fs.readFileSync(path.join(__dirname, '..', '..', 'web', 'app.js'), 'utf8');
+    const indexHtml46 = fs.readFileSync(path.join(__dirname, '..', '..', 'web', 'index.html'), 'utf8');
+    const catalogJs46 = fs.readFileSync(path.join(__dirname, '..', 'src', 'catalog.js'), 'utf8');
+    const routesJs46 = fs.readFileSync(path.join(__dirname, '..', 'src', 'routes.js'), 'utf8');
+    const xffFor46 = (phone) => `10.99.${Number(phone.slice(-4, -2))}.${Number(phone.slice(-2))}`;
+    // Registration with an explicit licence number (the shared helper
+    // hard-codes LIC-<last4>); doctor registration goes through the
+    // doctor endpoint so the specialty rule is exercised.
+    async function reg46(phone, role, licenseNo, extra = {}) {
+      const xff = `10.46.0.${Number(phone.slice(-2))}`;
+      await req('POST', '/api/otp/request', { xff, body: { phone, channel: 'whatsapp' } });
+      const code = await mockCode(phone);
+      const v = await req('POST', '/api/otp/verify', { xff, body: { phone, code } });
+      const tok = v.json?.accessToken;
+      await req('POST', '/api/me/terms', { xff, token: tok, body: { acceptedTerms: true, termsVersion: '1.1' } });
+      // v2.1.16 (§49): upload the certificate first, submit its document id.
+      const certUp46 = await req('POST', '/api/me/documents', { xff, token: tok, body: { kind: 'certificate', name: 'BLS', data: DOC_PDF } });
+      // Serial suffix 2 (not the shared helper's 1): §39 already
+      // registered providers whose last-4 digits match §46 phones, so
+      // the helper's national-ID formula would collide (409).
+      const nationalId = `303041901${phone.slice(-4)}2`;
+      const endpoint = role === 'doctor' ? '/api/providers/register-doctor' : '/api/providers/register';
+      const reg = await req('POST', endpoint, { token: tok, body: { ...TERMS, name: `Test ${role} 46`, providerType: role, role, nationalId, licenseNo, qualification: extra.qualification || 'دبلوم فني تمريض', certificates: [{ name: 'BLS' }], certificateDocumentIds: [certUp46.json?.document?.id], city: 'el-quseir', ...(extra.specialty != null ? { specialty: extra.specialty } : {}) } });
+      const login = await req('POST', '/api/auth/login-phone', { xff, body: { phone, role: 'provider' } });
+      return { token: reg.json?.tokens?.accessToken || login.json?.accessToken || tok, providerId: login.json?.providerId || reg.json?.id, reg, regStatus: reg.status, phone };
+    }
+    // One document upload + admin verification (licence docs carry the
+    // profession they were verified for).
+    async function uploadVerify46(providerToken, providerId, phone, kind, profession) {
+      const up = await req('POST', '/api/me/documents', { xff: xffFor46(phone), token: providerToken, body: { kind, name: `${kind}.pdf`, data: DOC_PDF } });
+      if (up.status !== 201) return { up, ver: null };
+      const ver = await req('POST', `/api/admin/providers/${providerId}/documents/${up.json?.document?.id}/verify`, { token: adminToken, body: { verified: true, ...(profession ? { profession } : {}) } });
+      return { up, ver };
+    }
+
+    // "Verified providers" is gone from the client; the server rule is an
+    // interim FORMAT check, not a registry lookup.
+    check('§46 home screen no longer says verified providers (AR + EN)', !webJs46.includes('موثّقون') && !webJs46.includes('موثقون') && !webJs46.includes('verified providers') && !webJs46.includes('Verified providers') && !indexHtml46.includes('موثّقون'), 'verified-providers wording still present');
+    check('§46 client role cards / join intros say registered, not verified', webJs46.includes('مسجَّلون في التطبيق بعد مقابلة قبول') && webJs46.includes('مسجَّلون بعد مقابلة قبول') && webJs46.includes('Registered nurses and doctors'), 'registered wording missing');
+    check('§46 server carries the interim licence-format rule (not a registry lookup)', routesJs46.includes('function validLicenceNoFormat') && routesJs46.includes('NOT a registry verification') && routesJs46.includes('licence NUMBER format check'), 'interim licence-format rule missing');
+    const specMatch46 = catalogJs46.match(/const DOCTOR_SPECIALTIES = \[([^\]]+)\]/);
+    const specCount46 = specMatch46 ? (specMatch46[1].match(/'/g) || []).length / 2 : 0;
+    check('§46 doctor specialty list exists in the catalog', !!specMatch46 && specCount46 === 17 && specMatch46[1].includes("'قلب'"), `DOCTOR_SPECIALTIES count=${specCount46}`);
+
+    // (a) Licence-number format.
+    const licA1 = await reg46('01046000001', 'nurse', 'LIC');
+    check('§46 (a) 3-char licence -> 400', licA1.regStatus === 400, JSON.stringify(licA1.reg?.json)?.slice(0, 200));
+    const licA2 = await reg46('01046000002', 'nurse', 'LIC 46A1');
+    check('§46 (a) licence with a space -> 400', licA2.regStatus === 400, JSON.stringify(licA2.reg?.json)?.slice(0, 200));
+    const licA3 = await reg46('01046000003', 'nurse', '123456');
+    check('§46 (a) sequential-digit licence -> 400', licA3.regStatus === 400, JSON.stringify(licA3.reg?.json)?.slice(0, 200));
+    const licA4 = await reg46('01046000004', 'nurse', 'LIC-46A1');
+    check('§46 (a) well-formed licence -> 201', licA4.regStatus === 201, JSON.stringify(licA4.reg?.json)?.slice(0, 200));
+
+    // (b) Doctor specialty must come from the list.
+    const docB1 = await reg46('01046000005', 'doctor', 'LIC-46B1');
+    check('§46 (b) doctor registration without specialty -> 400', docB1.regStatus === 400, JSON.stringify(docB1.reg?.json)?.slice(0, 200));
+    const docB2 = await reg46('01046000006', 'doctor', 'LIC-46B2', { specialty: 'قلب وأوعية دموية' });
+    check('§46 (b) doctor registration with a free-text specialty -> 400', docB2.regStatus === 400, JSON.stringify(docB2.reg?.json)?.slice(0, 200));
+    const docB3 = await reg46('01046000007', 'doctor', 'LIC-46B3', { specialty: 'قلب' });
+    check('§46 (b) doctor registration with a listed specialty -> 201', docB3.regStatus === 201, JSON.stringify(docB3.reg?.json)?.slice(0, 200));
+    r = await req('GET', '/api/providers/me', { token: docB3.token });
+    check('§46 (b) specialty shown in the public provider view', r.status === 200 && r.json?.specialty === 'قلب', JSON.stringify({ specialty: r.json?.specialty }));
+
+    // (c) Nurse: verification needs admin-verified licence AND identity docs.
+    const p46c = await reg46('01046000008', 'nurse', 'LIC-46C1');
+    check('§46 (c) nurse registered', p46c.regStatus === 201, JSON.stringify(p46c.reg?.json)?.slice(0, 200));
+    const int46c = await answerInterview(p46c.token, 'all-correct');
+    check('§46 (c) nurse passes interview', int46c.submit?.status === 200 && int46c.submit?.json?.status === 'passed', JSON.stringify(int46c.submit?.json));
+    r = await req('POST', `/api/admin/providers/${p46c.providerId}/verify`, { token: adminToken, body: { role: 'nurse' } });
+    check('§46 (c) verify without any licence document -> 409 license_document_required', r.status === 409 && r.json?.error === 'license_document_required', JSON.stringify(r.json)?.slice(0, 200));
+    const lic46c = await uploadVerify46(p46c.token, p46c.providerId, p46c.phone, 'licence', 'nurse');
+    check('§46 (c) licence document uploaded + admin-verified', lic46c.up?.status === 201 && lic46c.ver?.status === 200, JSON.stringify({ up: lic46c.up?.status, ver: lic46c.ver?.status }));
+    r = await req('POST', `/api/admin/providers/${p46c.providerId}/verify`, { token: adminToken, body: { role: 'nurse' } });
+    check('§46 (c) verify with licence doc but no identity doc -> 409 identity_document_required', r.status === 409 && r.json?.error === 'identity_document_required', JSON.stringify(r.json)?.slice(0, 200));
+    const id46c = await uploadVerify46(p46c.token, p46c.providerId, p46c.phone, 'id');
+    check('§46 (c) identity document uploaded + admin-verified', id46c.up?.status === 201 && id46c.ver?.status === 200, JSON.stringify({ up: id46c.up?.status, ver: id46c.ver?.status }));
+    r = await req('POST', `/api/admin/providers/${p46c.providerId}/verify`, { token: adminToken, body: { role: 'nurse' } });
+    check('§46 (c) verify with both documents verified -> 200 verified', r.status === 200 && r.json?.status === 'verified' && r.json?.licenseVerifiedBy === 'admin-document-review', JSON.stringify({ status: r.json?.status, by: r.json?.licenseVerifiedBy })?.slice(0, 200));
+
+    // (d) Two-admin role change to doctor (licence verified for doctor).
+    const p46d = await reg46('01046000009', 'nurse', 'LIC-46D1');
+    await answerInterview(p46d.token, 'all-correct');
+    const docs46d = await verifyProviderDocs(p46d.token, p46d.providerId, p46d.phone, 'doctor');
+    r = await req('GET', '/api/providers/me', { token: p46d.token });
+    check('§46 (d) doctor licence document verified for the doctor profession', docs46d.ok === true && r.status === 200 && r.json?.licenseVerifiedProfession === 'doctor', JSON.stringify({ docs: docs46d.ok, prof: r.json?.licenseVerifiedProfession }));
+    r = await req('POST', `/api/admin/providers/${p46d.providerId}/verify`, { token: adminToken, body: { role: 'doctor', specialty: 'قلب', adminName: 'Admin One' } });
+    check('§46 (d) one admin requests doctor role -> 200, role NOT applied, pending recorded', r.status === 200 && r.json?.role === 'nurse' && r.json?.pendingRoleChange?.to === 'doctor' && r.json?.pendingRoleChange?.requestedBy === 'Admin One' && r.json?.pendingRoleChange?.specialty === 'قلب', JSON.stringify({ role: r.json?.role, pending: r.json?.pendingRoleChange }));
+    r = await req('POST', `/api/admin/providers/${p46d.providerId}/verify-role`, { token: adminToken, body: { approvedBy: 'Admin One' } });
+    check('§46 (d) same admin cannot approve -> 409 same_admin', r.status === 409 && r.json?.error === 'same_admin', JSON.stringify(r.json)?.slice(0, 200));
+    r = await req('POST', `/api/admin/providers/${p46d.providerId}/verify-role`, { token: adminToken, body: { approvedBy: 'Admin Two', specialty: 'قلب' } });
+    check('§46 (d) second admin approves -> role doctor, specialty قلب, pending cleared', r.status === 200 && r.json?.role === 'doctor' && r.json?.specialty === 'قلب' && !r.json?.pendingRoleChange, JSON.stringify({ role: r.json?.role, specialty: r.json?.specialty, pending: r.json?.pendingRoleChange }));
+    r = await req('GET', '/api/admin/audit?limit=200', { token: adminToken });
+    const roleChg46 = (r.json || []).find((e) => e.action === 'admin.role_changed' && e.details?.providerId === p46d.providerId);
+    check('§46 (d) audit log has the role change with prior role + both admins', !!roleChg46 && roleChg46.details?.from === 'nurse' && roleChg46.details?.to === 'doctor' && roleChg46.details?.requestedBy === 'Admin One' && roleChg46.details?.approvedBy === 'Admin Two', JSON.stringify(roleChg46?.details));
+
+    // (e) Assistant -> nurse is a downward change: single admin, immediate.
+    // (reg46, not the shared helper: the helper's national-ID formula
+    // collides with §39's 01039000010.)
+    const p46e = await reg46('01046000010', 'assistant', 'LIC-46E1');
+    const int46e = await answerInterview(p46e.token, 'all-correct');
+    const ver46e = await verifyProvider(p46e.token, p46e.providerId, p46e.phone, 'assistant');
+    check('§46 (e) assistant verified', p46e.regStatus === 201 && int46e.submit?.json?.status === 'passed' && ver46e.docs.ok === true && ver46e.ver?.status === 200 && ver46e.ver?.json?.status === 'verified', JSON.stringify({ reg: p46e.regStatus, interview: int46e.submit?.json?.status, ver: ver46e.ver?.status }));
+    r = await req('POST', `/api/admin/providers/${p46e.providerId}/verify`, { token: adminToken, body: { role: 'nurse', adminName: 'Admin One' } });
+    check('§46 (e) one admin changes assistant -> nurse immediately, no pending', r.status === 200 && r.json?.role === 'nurse' && !r.json?.pendingRoleChange, JSON.stringify({ role: r.json?.role, pending: r.json?.pendingRoleChange }));
+
+    // (f) Interview points are held until the identity document is verified.
+    const p46f = await reg46('01046000011', 'nurse', 'LIC-46F1');
+    const int46f = await answerInterview(p46f.token, 'all-correct');
+    check('§46 (g) interview submit records interviewProctored:false', int46f.submit?.status === 200 && int46f.submit?.json?.interviewProctored === false, JSON.stringify({ proctored: int46f.submit?.json?.interviewProctored }));
+    r = await req('GET', '/api/providers/me', { token: p46f.token });
+    check('§46 (f) interview pass without identity verification -> interview points 0, held', r.status === 200 && r.json?.points?.interview === 0 && r.json?.points?.interviewHeld === true, JSON.stringify(r.json?.points));
+    check('§46 (f) interview points held until identity verified (interviewHeldReason surfaced)', typeof r.json?.points?.interviewHeldReason === 'string' && r.json.points.interviewHeldReason.length > 10, JSON.stringify(r.json?.points?.interviewHeldReason));
+    const docs46f = await verifyProviderDocs(p46f.token, p46f.providerId, p46f.phone, 'nurse');
+    check('§46 (f) licence + identity documents verified', docs46f.ok === true, JSON.stringify(docs46f));
+    r = await req('GET', '/api/providers/me', { token: p46f.token });
+    check('§46 (f) after identity verification -> interview points count (20)', r.status === 200 && r.json?.points?.interview === 20 && r.json?.points?.interviewHeld !== true, JSON.stringify(r.json?.points));
+    r = await req('GET', '/api/admin/applications?status=all', { token: adminToken });
+    const app46f = (r.json?.applications || []).find((a) => a.providerId === p46f.providerId);
+    check('§46 (g) admin applications view surfaces interviewProctored:false + identityVerified', r.status === 200 && app46f?.interviewProctored === false && app46f?.identityVerified === true, JSON.stringify({ proctored: app46f?.interviewProctored, identity: app46f?.identityVerified }));
+  }
+
+  // --- §47 v2.1.16 step 7 (audit A11/A13/A14/B6/B7/B8/B9/B10/B11/B12/B14) ---
+  {
+    console.log('\n[§47 step 7: allergy warning, hotels, hold-not-forfeit, 72h escalation, badge renames, tier hidden, 0 stars, triage/VIP/SOS, postop/physio/bonus, bag 4000]');
+    const webJs47 = fs.readFileSync(path.join(__dirname, '..', '..', 'web', 'app.js'), 'utf8');
+    const readme47 = fs.readFileSync(path.join(__dirname, '..', '..', 'web', 'README.md'), 'utf8');
+    const termsHtml47 = fs.readFileSync(path.join(__dirname, '..', '..', 'web', 'terms.html'), 'utf8');
+    const catalogJs47 = fs.readFileSync(path.join(__dirname, '..', 'src', 'catalog.js'), 'utf8');
+    const XFF47 = '10.47.1.1';
+
+    // (a) allergy_test warning (A11): AR+EN string, rendered in the
+    // service card AND in the booking form.
+    check('§47 (a) allergyTestWarning AR+EN present', webJs47.includes('اختبار الحساسية قد يسبب رد فعل تحسسي شديد') && webJs47.includes('An allergy test can cause a severe allergic reaction'), 'warning string missing');
+    check('§47 (a) warning rendered in service card + booking form', webJs47.includes('s.id === "allergy_test"') && webJs47.includes('bkAllergyWarning') && webJs47.includes('t("allergyTestWarning")'), 'warning render missing');
+
+    // (b) hotels (A13): Swissôtel + Mövenpick are targets, not contracted.
+    check('§47 (b) HOTELS h01/h10 contracted: false', /id: "h01"[^}]*contracted: false/.test(webJs47) && /id: "h10"[^}]*contracted: false/.test(webJs47) && !webJs47.includes('contracted: true'), 'hotel flags wrong');
+    check('§47 (b) README no longer says marked contracted', readme47.includes('listed, not yet contracted') && !readme47.includes('marked contracted'), 'README drift');
+
+    // (c) terms §10/§11 (A14): hold, 7-day objection, active re-acceptance.
+    r = await req('GET', '/api/terms');
+    const termsAr47 = r.json?.textAr || '';
+    const termsEn47 = r.json?.textEn || '';
+    check('§47 (c) terms §10: no forfeiture wording, hold + 7-day objection stated', r.status === 200 && !termsAr47.includes('مصادرة') && termsAr47.includes('حجز المستحقات المعلقة') && termsAr47.includes('7 أيام') && !termsEn47.includes('forfeiture of pending settlement') && termsEn47.includes('never forfeited') && termsEn47.includes('7 days from the ban'), '§10 drift');
+    check('§47 (c) terms §11: material changes need active re-acceptance', termsAr47.includes('قبولك النشط') && termsEn47.includes('actively re-accept'), '§11 drift');
+
+    // (d) §6 matches code (B6): cancel window runs from acceptance.
+    check('§47 (d) terms §6 states the code rule (after acceptance + 3 working days)', termsAr47.includes('بعد قبول مقدم الرعاية، الإلغاء مسموح خلال 15 دقيقة فقط من القبول') && termsAr47.includes('3 أيام عمل') && termsEn47.includes('within 15 minutes of acceptance') && termsEn47.includes('3 working days'), '§6 drift');
+    check('§47 (d) terms §6 states the 72h complaint decision', termsAr47.includes('72 ساعة') && termsEn47.includes('within 72 hours'), '§6 complaint deadline missing');
+
+    // Live flows: a fresh verified nurse (P47a) for the cancel-window,
+    // review and ban-hold checks.
+    const p47a = await registerProvider('01047000074', 'nurse', { xff: XFF47 });
+    check('§47 (d) nurse P47a registered', p47a.regStatus === 201, JSON.stringify(p47a.reg?.json)?.slice(0, 200));
+    const int47a = await answerInterview(p47a.token, 'all-correct');
+    check('§47 (d) nurse P47a passes interview', int47a.submit?.status === 200 && int47a.submit?.json?.status === 'passed', JSON.stringify(int47a.submit?.json));
+    const ver47a = await verifyProvider(p47a.token, p47a.providerId, p47a.phone, 'nurse');
+    check('§47 (d) nurse P47a verified (licence + identity docs)', ver47a.docs.ok === true && ver47a.ver?.status === 200 && ver47a.ver?.json?.status === 'verified', JSON.stringify(ver47a.ver?.json)?.slice(0, 200));
+    // (A14b) the server already enforces termsVersion on booking.
+    r = await req('POST', '/api/bookings', { token: patientToken2, body: { acceptedTerms: true, termsVersion: '1.0',
+      patientName: 'Test Patient', serviceCode: 'standard', paymentMethod: 'cash_receipt',
+      distanceKm: 2, respectCharterAccepted: true, triage: { dangerSigns: [] },
+    } });
+    check('§47 (d) booking with stale termsVersion 1.0 -> 400', r.status === 400, JSON.stringify(r.json)?.slice(0, 200));
+    // Cancel immediately after acceptance -> inside the 15-minute window
+    // that runs FROM acceptance (CANCEL_WINDOW_MS=5000 in this test).
+    r = await req('POST', '/api/bookings', { token: patientToken2, body: { ...TERMS,
+      patientName: 'Test Patient', serviceCode: 'standard', paymentMethod: 'cash_receipt',
+      distanceKm: 2, respectCharterAccepted: true, triage: { dangerSigns: [] },
+    } });
+    check('§47 (d) booking created (held)', r.status === 201 && r.json?.status === 'held', JSON.stringify(r.json)?.slice(0, 200));
+    const bk47a = r.json?.id;
+    r = await req('POST', `/api/bookings/${bk47a}/accept`, { token: p47a.token });
+    check('§47 (d) P47a accepts', r.status === 200 && r.json?.status === 'accepted', JSON.stringify(r.json)?.slice(0, 200));
+    r = await req('POST', `/api/bookings/${bk47a}/cancel`, { token: patientToken2 });
+    check('§47 (d) cancel right after acceptance -> 200 (window runs from acceptance)', r.status === 200 && r.json?.status === 'cancelled', JSON.stringify(r.json)?.slice(0, 200));
+
+    // (i) review stars start at 0 (B10): file guard + server rejection.
+    check('§47 (i) reviewStars starts at 0 with an explicit-tap guard', webJs47.includes('let reviewStars = 0;') && webJs47.includes('reviewStars < 1') && webJs47.includes('reviewStarsRequired') && webJs47.includes('t("reviewStarsLabel")'), 'stars guard missing');
+    r = await req('POST', '/api/bookings', { token: patientToken2, body: { ...TERMS,
+      patientName: 'Test Patient', serviceCode: 'standard', paymentMethod: 'cash_receipt',
+      distanceKm: 2, respectCharterAccepted: true, triage: { dangerSigns: [] },
+    } });
+    const bk47b = r.json?.id;
+    await req('POST', `/api/bookings/${bk47b}/accept`, { token: p47a.token });
+    await req('POST', `/api/bookings/${bk47b}/vitals`, { token: p47a.token, body: { bpSystolic: 120, bpDiastolic: 80, pulse: 78, glucose: 110, oxygen: 98, temp: 36.6 } });
+    r = await req('POST', `/api/bookings/${bk47b}/complete-provider`, { token: p47a.token });
+    check('§47 (i) P47a confirms the visit', r.status === 200 && r.json?.status === 'provider_confirmed', JSON.stringify(r.json)?.slice(0, 200));
+    r = await req('POST', `/api/bookings/${bk47b}/confirm-patient`, { token: patientToken2 });
+    check('§47 (i) patient confirms', r.status === 200 && r.json?.status === 'patient_confirmed', JSON.stringify(r.json)?.slice(0, 200));
+    r = await req('POST', `/api/bookings/${bk47b}/review`, { token: patientToken2, body: { rating: 0, comment: '', circumventionReported: false } });
+    check('§47 (i) review with 0 stars -> 400 (server rejects)', r.status === 400, JSON.stringify(r.json)?.slice(0, 200));
+    r = await req('POST', `/api/bookings/${bk47b}/review`, { token: patientToken2, body: { rating: 5, comment: 'Great, professional nurse.', circumventionReported: false } });
+    check('§47 (i) review with 5 stars -> released, provider 315 (Starter 30% of 450)', r.status === 200 && r.json?.status === 'released' && r.json?.providerShareEgp === 315, JSON.stringify(r.json)?.slice(0, 300));
+
+    // (A14 live) permanent ban -> HELD, never forfeited.
+    // Cash bookings settle on the NET: the provider collected 450 cash,
+    // keeps a 315 share, owes the app 135 — so the held/complaint_hold
+    // line amount is 135 (the unsettled net), while providerShareEgp
+    // stays 315 and deductedEgp sums providerShareEgp (315) on deduct.
+    r = await req('GET', '/api/providers/wallet', { token: p47a.token });
+    const line47a = (r.json?.ledger || []).find((l) => l.bookingId === bk47b);
+    check('§47 (A14) before the ban the released line is complaint_hold (cash net 135, share 315)', r.status === 200 && line47a?.direction === 'complaint_hold' && line47a?.amountEgp === 135 && line47a?.providerShareEgp === 315, JSON.stringify(line47a)?.slice(0, 300));
+    r = await req('POST', `/api/admin/providers/${p47a.providerId}/suspend`, { token: adminToken, body: { permanent: true } });
+    check('§47 (A14) permanent ban applied', r.status === 200 && r.json?.permanentBan === true, JSON.stringify(r.json)?.slice(0, 200));
+    r = await req('GET', '/api/providers/wallet', { token: p47a.token });
+    const held47a = (r.json?.ledger || []).find((l) => l.bookingId === bk47b);
+    check('§47 (A14) after the ban the line is held_pending_objection with the amount kept (cash net 135)', held47a?.direction === 'held_pending_objection' && held47a?.amountEgp === 135 && held47a?.providerShareEgp === 315 && !!held47a?.heldUntil, JSON.stringify(held47a)?.slice(0, 300));
+    check('§47 (A14) totals show heldPendingObjectionEgp 135, no forfeited direction, banHold present', r.json?.totals?.heldPendingObjectionEgp === 135 && !(r.json?.ledger || []).some((l) => l.direction === 'forfeited') && !!r.json?.banHold?.heldUntil, JSON.stringify(r.json?.totals));
+    r = await req('POST', `/api/admin/providers/${p47a.providerId}/ban-hold-decision`, { token: adminToken, body: { decision: 'release' } });
+    check('§47 (A14) admin releases the hold', r.status === 200, JSON.stringify(r.json)?.slice(0, 200));
+    r = await req('GET', '/api/providers/wallet', { token: p47a.token });
+    const rel47a = (r.json?.ledger || []).find((l) => l.bookingId === bk47b);
+    check('§47 (A14) after release the line is complaint_hold again (135), hold total 0', rel47a?.direction === 'complaint_hold' && rel47a?.amountEgp === 135 && (r.json?.totals?.heldPendingObjectionEgp || 0) === 0, JSON.stringify(rel47a)?.slice(0, 300));
+    r = await req('POST', `/api/admin/providers/${p47a.providerId}/ban-hold-decision`, { token: adminToken, body: { decision: 'release' } });
+    check('§47 (A14) a second hold decision -> 409', r.status === 409, JSON.stringify(r.json)?.slice(0, 200));
+
+    // (A14 live, deduct) a second provider: release -> ban -> deduct.
+    const releaseVisit47 = async (prov) => {
+      const b = await req('POST', '/api/bookings', { token: patientToken2, body: { ...TERMS,
+        patientName: 'Test Patient', serviceCode: 'standard', paymentMethod: 'cash_receipt',
+        distanceKm: 2, respectCharterAccepted: true, triage: { dangerSigns: [] },
+      } });
+      const id = b.json?.id;
+      await req('POST', `/api/bookings/${id}/accept`, { token: prov.token });
+      await req('POST', `/api/bookings/${id}/vitals`, { token: prov.token, body: { bpSystolic: 120, bpDiastolic: 80, pulse: 78, glucose: 110, oxygen: 98, temp: 36.6 } });
+      await req('POST', `/api/bookings/${id}/complete-provider`, { token: prov.token });
+      await req('POST', `/api/bookings/${id}/confirm-patient`, { token: patientToken2 });
+      const rv = await req('POST', `/api/bookings/${id}/review`, { token: patientToken2, body: { rating: 5, comment: 'Great, professional nurse.', circumventionReported: false } });
+      return { id, released: rv.status === 200 && rv.json?.status === 'released' && rv.json?.providerShareEgp === 315 };
+    };
+    const p47b = await registerProvider('01047000075', 'nurse', { xff: '10.47.1.2' });
+    check('§47 (A14) nurse P47b registered', p47b.regStatus === 201, JSON.stringify(p47b.reg?.json)?.slice(0, 200));
+    const int47b = await answerInterview(p47b.token, 'all-correct');
+    check('§47 (A14) nurse P47b passes interview', int47b.submit?.status === 200 && int47b.submit?.json?.status === 'passed', JSON.stringify(int47b.submit?.json));
+    const ver47b = await verifyProvider(p47b.token, p47b.providerId, p47b.phone, 'nurse');
+    check('§47 (A14) nurse P47b verified', ver47b.docs.ok === true && ver47b.ver?.status === 200 && ver47b.ver?.json?.status === 'verified', JSON.stringify(ver47b.ver?.json)?.slice(0, 200));
+    const visit47b = await releaseVisit47(p47b);
+    check('§47 (A14) P47b visit released (provider 315)', visit47b.released, visit47b.id || 'no booking');
+    r = await req('POST', `/api/admin/providers/${p47b.providerId}/suspend`, { token: adminToken, body: { permanent: true } });
+    check('§47 (A14) P47b permanently banned', r.status === 200 && r.json?.permanentBan === true, JSON.stringify(r.json)?.slice(0, 200));
+    r = await req('POST', `/api/admin/providers/${p47b.providerId}/ban-hold-decision`, { token: adminToken, body: { decision: 'deduct' } });
+    check('§47 (A14) admin deducts the hold', r.status === 200, JSON.stringify(r.json)?.slice(0, 200));
+    r = await req('GET', '/api/providers/wallet', { token: p47b.token });
+    const ded47b = (r.json?.ledger || []).find((l) => l.bookingId === visit47b.id);
+    check('§47 (A14) after deduct the line is deducted with amount 0, totals.deductedEgp 315', ded47b?.direction === 'deducted' && ded47b?.amountEgp === 0 && r.json?.totals?.deductedEgp === 315, JSON.stringify({ line: ded47b, totals: r.json?.totals })?.slice(0, 300));
+    const p47c = await registerProvider('01047000076', 'nurse', { xff: '10.47.1.3' });
+    check('§47 (A14) nurse P47c registered (never banned)', p47c.regStatus === 201, JSON.stringify(p47c.reg?.json)?.slice(0, 200));
+    r = await req('POST', `/api/admin/providers/${p47c.providerId}/ban-hold-decision`, { token: adminToken, body: { decision: 'release' } });
+    check('§47 (A14) hold decision on a non-banned provider -> 409', r.status === 409, JSON.stringify(r.json)?.slice(0, 200));
+
+    // (e) complaint open > 72h -> escalated flag + audit event (B6),
+    // on a seeded second server (same pattern as §39j).
+    {
+      const DATA47 = path.join(__dirname, 'smoke-data-47.json');
+      if (fs.existsSync(DATA47)) fs.unlinkSync(DATA47);
+      const at47 = new Date(Date.now() - 73 * 60 * 60 * 1000).toISOString();
+      const dl47 = new Date(new Date(at47).getTime() + 24 * 60 * 60 * 1000).toISOString();
+      const seed47 = {
+        bookings: { bk_seed_47: { id: 'bk_seed_47', kind: 'standard', status: 'patient_confirmed', patientConfirmedAt: at47, complaintDeadline: dl47, settleableAt: dl47, providerId: 'prov_seed_47', patientPhone: '01000000001', serviceCode: 'standard', amountEgp: 450, providerShareEgp: 315, appShareEgp: 135, paymentMethod: 'cash_receipt', cashCollectedByProvider: false, complaint: true, complaintStatus: 'open', complaintAt: at47, circumventionHold: false } },
+        providers: { prov_seed_47: { id: 'prov_seed_47', demo: false, phone: '01000000002', name: 'Seed Provider 47', role: 'nurse', providerType: 'nurse', city: 'el-quseir', tier: 'Starter', status: 'verified', nationalIdLast4: '0002', licenseLast4: 'SEED', certificates: [{ name: 'BLS', verified: false }], courses: [], languageCertificates: [], extraLanguages: [], claimedLanguages: [], qualification: 'دبلوم فني تمريض', cv: { qualification: 'دبلوم فني تمريض', experienceYears: null, workplace: null, summary: null, languages: [] }, atsGates: { passed: true, failed: [] }, lastReevaluatedAt: new Date().toISOString(), interviewStatus: 'passed', interviewScore: 36, interviewPoints: 20, ratingAvg: null, completedVisits: 0, casesByWeek: {}, joinedAt: new Date().toISOString(), createdAt: new Date().toISOString(), warnings: [], suspended: false, permanentBan: false, documents: [], cvEvaluation: null, verifiedCertificates: 0 } },
+        safetyReports: [{ id: 'sr_seed_47', bookingId: 'bk_seed_47', reporterPhone: '01000000001', reporterRole: 'patient', type: 'complaint', description: 'seeded overdue complaint', at: at47, status: 'open' }],
+      };
+      fs.writeFileSync(DATA47, JSON.stringify(seed47));
+      const env47 = { ...process.env, PORT: '3460', NODE_ENV: 'test', DATA_FILE: DATA47, MOCK_OTP: 'true', JWT_SECRET: 'smoke-test-secret', ADMIN_PIN: TEST_ADMIN_PIN, AUTO_RELEASE_MS: '1000', BOOKING_LIMIT_MAX: '1000', CANCEL_WINDOW_MS: '5000', MIN_VISIT_MS: '0', SWEEP_INTERVAL_MS: '3600000' };
+      let child47 = spawn('node', [path.join(__dirname, '..', 'server.js')], { env: env47, stdio: ['ignore', 'pipe', 'pipe'] });
+      const req47 = async (method, p, { token, body } = {}) => {
+        const headers = { 'Content-Type': 'application/json' };
+        if (token) headers.Authorization = `Bearer ${token}`;
+        const rr = await fetch('http://127.0.0.1:3460' + p, { method, headers, body: body ? JSON.stringify(body) : undefined });
+        let json = null; try { json = await rr.json(); } catch {}
+        return { status: rr.status, json };
+      };
+      try {
+        let up47 = false;
+        for (let i = 0; i < 40; i++) { try { const rr = await fetch('http://127.0.0.1:3460/health'); if (rr.ok) { up47 = true; break; } } catch {} await sleep(250); }
+        check('§47 (e) seeded second server starts', up47);
+        if (up47) {
+          const ar47 = await req47('POST', '/api/admin/pin/verify', { body: { pin: TEST_ADMIN_PIN } });
+          const tok47 = ar47.json?.token;
+          check('§47 (e) seeded server admin login', ar47.status === 200 && !!tok47, JSON.stringify(ar47.json));
+          r = await req47('POST', '/api/jobs/sweep', { token: tok47 });
+          check('§47 (e) sweep escalates the 73h-open complaint', r.status === 200 && (r.json?.complaintsEscalated || []).includes('sr_seed_47'), JSON.stringify(r.json?.complaintsEscalated));
+          r = await req47('GET', '/api/admin/sos', { token: tok47 });
+          const sr47 = (r.json?.safetyReports || []).find((x) => x.id === 'sr_seed_47');
+          check('§47 (e) admin SOS read shows escalated=true + escalatedAt (read-path escalation)', !!sr47 && sr47.escalated === true && !!sr47.escalatedAt && sr47.status === 'open', JSON.stringify(sr47)?.slice(0, 300));
+          r = await req47('GET', '/api/admin/audit?limit=200', { token: tok47 });
+          check('§47 (e) audit carries complaint.escalated for the report', Array.isArray(r.json) && r.json.some((e) => e.action === 'complaint.escalated' && e.details?.reportId === 'sr_seed_47'), JSON.stringify(r.json)?.slice(0, 300));
+        }
+      } finally {
+        try { child47.kill('SIGTERM'); } catch {}
+        await sleep(500);
+        if (fs.existsSync(DATA47)) fs.unlinkSync(DATA47);
+      }
+    }
+
+    // (f) tourist badge renamed (B7).
+    check('§47 (f) tourist badge renamed, explanation on tap (6/8)', webJs47.includes('يتحدث الإنجليزية — اختبار لغة داخل التطبيق') && webJs47.includes('Speaks English — in-app language test') && !webJs47.includes('متوافق مع السياح') && webJs47.includes('touristBadgeWhy') && webJs47.includes('(6/8)'), 'badge rename missing');
+    // (g) certified-trainer badge renamed (B8).
+    check('§47 (g) "مدرب معتمد" gone, "دورات موثّقة" present (web + terms)', !webJs47.includes('مدرب معتمد') && webJs47.includes('دورات موثّقة') && !webJs47.includes('Certified Trainer') && webJs47.includes('Verified courses') && termsAr47.includes('دورات موثّقة') && !termsAr47.includes('مدرب معتمد'), 'badge rename missing');
+    // (h) patient-facing provider card has no tier badge (B9).
+    const favLine47 = webJs47.split('\n').find((l) => l.includes('esc(f.name || "")'));
+    check('§47 (h) favorites card shows no tier badge', !!favLine47 && !favLine47.includes('f.tier') && !favLine47.includes('badge-gold'), favLine47 || 'favorites line not found');
+    check('§47 (h) provider/admin views still show tiers', webJs47.includes('esc(p.tier || "Starter")') || webJs47.includes('esc(a.tier || "Starter")'), 'tier displays lost');
+    // (j) triage routine + VIP + SOS wording (B11).
+    check('§47 (j) triage disclaimer present AR+EN and rendered under the intro + in the routine result', webJs47.includes('هذا تقييم أولي آلي وليس تشخيصًا طبيًا') && webJs47.includes('This is an automated first assessment, not a medical diagnosis') && webJs47.includes('t("triageDisclaimer")'), 'disclaimer missing');
+    check('§47 (j) triageRoutine/VIP/SOS new wording, no 20–30 promise anywhere', webJs47.includes('بناءً على إجاباتك لا تظهر علامات طارئة') && webJs47.includes('Based on your answers there are no emergency signs') && webJs47.includes('أولوية إسناد داخل القصير') && webJs47.includes('priority assignment inside El Quseir') && webJs47.includes('لا تنتظر اتصالنا') && webJs47.includes('do not wait for our call') && !webJs47.includes('20–30') && !webJs47.includes('20-30'), 'arrival wording drift');
+    // (k) postop/physio/bonus wording (B12).
+    r = await req('GET', '/api/bootstrap');
+    const postop47 = (r.json?.services || []).find((s) => s.code === 'postop');
+    const physio47 = (r.json?.services || []).find((s) => s.code === 'physio_session');
+    check('§47 (k) bootstrap postop = hospital-to-home after discharge, pre-arranged', !!postop47 && (postop47.includes_ar || '').includes('حسب ترتيب مسبق مع المستشفى') && !(postop47.includes_ar || '').includes('غرفة العمليات'), JSON.stringify(postop47)?.slice(0, 300));
+    check('§47 (k) bootstrap physio states one session + stroke needs a doctor plan', !!physio47 && (physio47.includes_ar || '').includes('خطة علاجية من الطبيب المعالج') && !(physio47.includes_ar || '').includes('تأهيل ما بعد الجلطة،'), JSON.stringify(physio47)?.slice(0, 300));
+    check('§47 (k) language bonus is test-based, not certificate-based', webJs47.includes('اختبار اللغة داخل التطبيق لهذه اللغة') && webJs47.includes('in-app language test for that language') && !webJs47.includes('شهادة معتمدة بهذه اللغة') && !webJs47.includes('holds a certificate for that language'), 'bonus wording drift');
+    // (l) bag fallback 4000 (B14); catalog + store fallbacks untouched.
+    check('§47 (l) app.js bag fallback is 4000 (no 3150 left)', !webJs47.includes(': 3150)') && webJs47.includes('? bag.priceEgp : 4000') && webJs47.includes('? b.priceEgp : 4000'), 'bag fallback drift');
+    check('§47 (l) catalog BAG_PRICE_EGP is 4000 (v2.1.16 queued step done)', catalogJs47.includes('const BAG_PRICE_EGP = 4000;') && !catalogJs47.includes('3150'), 'catalog bag price drift');
+    // terms.html fallback (B6/A14): cancel + 72h wording.
+    check('§47 (B6/A14) terms.html fallback states the new cancel rule + 72h decision', termsHtml47.includes('الإلغاء في أي وقت قبل قبول مقدم الرعاية وخلال 15 دقيقة بعد قبوله') && termsHtml47.includes('تُحسم خلال 72 ساعة'), 'terms.html fallback drift');
+  }
+
+  // --- §48 v2.1.16 step 8 (audit C1–C9): emergency disclaimer, price-summary terms, video stays removed, estimated arrival, review why-line, medical-file + insurance cards, fallback terms sync, Shifa Care credit ---
+  {
+    console.log('\n[§48 v2.1.16 step 8: C1–C9 UI improvements]');
+    const webJs48 = fs.readFileSync(path.join(__dirname, '..', '..', 'web', 'app.js'), 'utf8');
+    const termsHtml48 = fs.readFileSync(path.join(__dirname, '..', '..', 'web', 'terms.html'), 'utf8');
+    const indexHtml48 = fs.readFileSync(path.join(__dirname, '..', '..', 'web', 'index.html'), 'utf8');
+    const EMERG_AR48 = 'شفاء كير ليس خدمة طوارئ — في أي حالة طارئة اتصل بالإسعاف 123 أولًا.';
+    const EMERG_EN48 = 'Shifa Care is not an emergency service — in any emergency call the ambulance on 123 first.';
+
+    // (a) C1: emergency disclaimer under the home intro + above the booking form, AR+EN.
+    check('§48 (a) emergency disclaimer strings AR+EN present', webJs48.includes(EMERG_AR48) && webJs48.includes(EMERG_EN48), 'disclaimer string missing');
+    check('§48 (a) disclaimer rendered under homeIntro on the home screen', webJs48.includes('<p>${t("homeIntro")}</p>') && webJs48.includes('<p class="alert alert-warn">${t("emergencyDisclaimer")}</p>') && webJs48.indexOf('<p>${t("homeIntro")}</p>') < webJs48.indexOf('<p class="alert alert-warn">${t("emergencyDisclaimer")}</p>'), 'disclaimer not under homeIntro');
+    check('§48 (a) disclaimer rendered above the booking form', webJs48.includes('<h2>📝 ${t("bookingTitle")}</h2>') && webJs48.includes('<div class="alert alert-warn">${t("emergencyDisclaimer")}</div>') && webJs48.indexOf('<h2>📝 ${t("bookingTitle")}</h2>') < webJs48.indexOf('<div class="alert alert-warn">${t("emergencyDisclaimer")}</div>'), 'disclaimer not above booking form');
+
+    // (b) C2: cancel/complaint terms inside the price summary card, before payment.
+    check('§48 (b) price-summary terms AR+EN present', webJs48.includes('الإلغاء: في أي وقت قبل قبول مقدم الرعاية، وخلال 15 دقيقة بعد قبوله') && webJs48.includes('الشكوى: خلال 24 ساعة من انتهاء الخدمة، وتُحسم خلال 72 ساعة') && webJs48.includes('الاسترداد (InstaPay فقط)') && webJs48.includes('Cancellation: any time before a provider accepts') && webJs48.includes('Complaints: within 24 hours of the service ending, decided within 72 hours') && webJs48.includes('Refunds (InstaPay only)'), 'price-summary terms missing');
+    check('§48 (b) terms rendered inside the price-summary card (after total, before confirm)', webJs48.indexOf('id="pvTotal"') < webJs48.indexOf('t("priceSummaryTerms")') && webJs48.indexOf('t("priceSummaryTerms")') < webJs48.indexOf('t("confirmBooking")'), 'terms not in price summary');
+
+    // (c) C3: no video-booking path remains (done by A8, step 5) — pickers filter video, server rejects video.
+    r = await req('POST', '/api/bookings', { token: patientToken2, body: { ...TERMS, patientName: 'Video Patient 48', serviceCode: 'video', paymentMethod: 'cash_receipt', distanceKm: 2, respectCharterAccepted: true, triage: { dangerSigns: [] } } });
+    check('§48 (c) booking video -> 400, not available', r.status === 400 && /غير متاحة/.test(r.json?.message || ''), JSON.stringify(r.json)?.slice(0, 200));
+    check('§48 (c) client pickers filter video out; doctors page shows it as coming soon only', webJs48.includes('services().filter((s) => s.id !== "video")') && webJs48.includes('videoSoon') && webJs48.includes('استشارة الفيديو قريبًا') && !webJs48.includes("pickService('video')") && !webJs48.includes("pickServiceAndBook('video')"), 'video picker handling drift');
+    check('§48 (c) coming-soon card promises no call link or duration', !webJs48.includes('رابط فيديو') && !webJs48.includes('رابط مكالمة') && !webJs48.includes('مدة المكالمة') && !webJs48.includes('video call link'), 'video promise present');
+
+    // (d) C4: arrival progress labelled as an estimate, computed from distance — no live GPS.
+    check('§48 (d) arrival labelled estimated AR+EN, with distance basis', webJs48.includes('وقت الوصول التقديري خلال') && webJs48.includes('Estimated arrival in') && webJs48.includes('وقت وصول تقديري يُحسب من المسافة') && webJs48.includes('Estimated arrival time, calculated from distance'), 'estimated-arrival wording missing');
+    check('§48 (d) estimate note rendered under the arrival bar; no live-GPS promise', webJs48.includes('t("etaEstimatedNote")') && webJs48.includes('No live GPS') && !webJs48.includes('GPS حي') && !webJs48.includes('تتبع لحظي') && !webJs48.includes('live GPS tracking'), 'live-GPS wording drift');
+
+    // (e) C5: review screen explains WHY the off-app question is asked; 0-star default intact.
+    check('§48 (e) review why-line AR+EN present and rendered on the review screen', webJs48.includes('نسأل عن التعامل خارج التطبيق لحماية حقوقك وحقوق مقدم الرعاية') && webJs48.includes('التعامل خارج التطبيق يُلغي ضمانات المنصة') && webJs48.includes("We ask about off-app dealing to protect your rights and the provider's rights") && webJs48.includes('t("reviewCircWhy")'), 'review why-line missing');
+    check('§48 (e) reviewStars still starts at 0 (B10 intact)', webJs48.includes('let reviewStars = 0;') && !webJs48.includes('let reviewStars = 5;'), '0-star default lost');
+
+    // (f) C6: medical-file card keeps coming soon, no yearly-subscription wording.
+    check('§48 (f) medical-file card says coming soon, no subscription wording', webJs48.includes('medFileTitle: "📁 ملف طبي كامل"') && webJs48.includes('medFileTitle: "📁 Full medical file"') && webJs48.includes('ملفك الطبي الكامل قادم قريبًا') && !webJs48.includes('اشتراك سنوي') && !webJs48.includes('yearly subscription'), 'medical-file card drift');
+
+    // (g) C7: insurance card states nobody signs it and insurers are not guaranteed to accept it.
+    check('§48 (g) insurance card: no signature + no insurer-acceptance promise', webJs48.includes('ولا يحمل توقيع طبيب') && webJs48.includes('لا يوقّع هذا الملخص أحد') && webJs48.includes('ولا نضمن قبول أي شركة تأمين له') && webJs48.includes("carries no doctor's signature") && webJs48.includes('Nobody signs this summary') && webJs48.includes('we do not guarantee that any insurer will accept it'), 'insurance card wording drift');
+
+    // (h) C8: fallback terms texts identical in substance (incl. intermediary sentence).
+    const fbAr48 = (webJs48.match(/const TERMS_FALLBACK_AR = "([^"]*)"/) || [])[1] || '';
+    const fbHtml48 = (termsHtml48.match(/termsBody"\)\.textContent = "([^"]*)"/) || [])[1] || '';
+    check('§48 (h) both fallback terms carry the intermediary sentence', fbAr48.includes('شفاء كير وسيط تقني يربطك بمقدم رعاية مستقل') && fbHtml48.includes('شفاء كير وسيط تقني يربطك بمقدم رعاية مستقل'), 'intermediary sentence missing from a fallback');
+    check('§48 (h) both fallbacks state violations/7-day objection + active re-acceptance', fbAr48.includes('مخالفة الشروط تعني تحذيرًا ثم إيقافًا ثم حظرًا نهائيًا مع حجز المستحقات المعلقة لحين البتّ في الاعتراض خلال 7 أيام') && fbHtml48.includes('مخالفة الشروط تعني تحذيرًا ثم إيقافًا ثم حظرًا نهائيًا مع حجز المستحقات المعلقة لحين البتّ في الاعتراض خلال 7 أيام') && fbAr48.includes('التعديلات الجوهرية على الشروط تحتاج قبولًا نشطًا منك داخل التطبيق') && fbHtml48.includes('التعديلات الجوهرية على الشروط تحتاج قبولًا نشطًا منك داخل التطبيق'), 'fallback terms drift');
+
+    // (i) C9: no "AI Clinic" credit in user-facing text (app.js + terms.html + index.html).
+    check('§48 (i) no AI Clinic credit in user-facing text', !webJs48.includes('AI Clinic') && !termsHtml48.includes('AI Clinic') && !indexHtml48.includes('AI Clinic') && webJs48.includes('creditBy: "فريق شفاء كير"') && webJs48.includes('creditBy: "Shifa Care team"') && termsHtml48.includes('فريق شفاء كير — Shifa Care team'), 'AI Clinic credit remains');
+  }
+
+  // --- §49 v2.1.16 queued items: bag price 3150 -> 4000 (16 x 250) + ATS certificate upload-on-select ---
+  {
+    console.log('\n[§49 v2.1.16 queued: bag 4000 + ATS certificate upload-on-select]');
+    const XFF49 = '10.49.0.9';
+
+    // (a) Catalog constants: 4000 EGP, 16 weeks, 250/week, final week 250 — 16 x 250 = 4000 exactly.
+    check('§49 (a) BAG_PRICE_EGP is 4000, 16 weeks x 250/week, final week 250', BAG_PRICE_EGP === 4000 && BAG_INSTALLMENT_WEEKS === 16 && BAG_WEEKLY_INSTALLMENT_EGP === 250 && BAG_FINAL_WEEK_EGP === 250, `price=${BAG_PRICE_EGP} weeks=${BAG_INSTALLMENT_WEEKS} weekly=${BAG_WEEKLY_INSTALLMENT_EGP} final=${BAG_FINAL_WEEK_EGP}`);
+    check('§49 (a) 16 x 250 equals the 4000 bag price exactly (no tail payment)', BAG_INSTALLMENT_WEEKS * BAG_WEEKLY_INSTALLMENT_EGP === BAG_PRICE_EGP, `${BAG_INSTALLMENT_WEEKS} x ${BAG_WEEKLY_INSTALLMENT_EGP} = ${BAG_INSTALLMENT_WEEKS * BAG_WEEKLY_INSTALLMENT_EGP}`);
+
+    // (b) No 3150 remains in server/src + web/app.js; no 12/13-week bag schedule wording remains.
+    const catalogJs49 = fs.readFileSync(path.join(__dirname, '..', 'src', 'catalog.js'), 'utf8');
+    const routesJs49 = fs.readFileSync(path.join(__dirname, '..', 'src', 'routes.js'), 'utf8');
+    const storeJs49 = fs.readFileSync(path.join(__dirname, '..', 'src', 'store.js'), 'utf8');
+    const webJs49 = fs.readFileSync(path.join(__dirname, '..', '..', 'web', 'app.js'), 'utf8');
+    check('§49 (b) no 3150 remains in server/src (catalog/routes/store) + web/app.js', !catalogJs49.includes('3150') && !routesJs49.includes('3150') && !storeJs49.includes('3150') && !webJs49.includes('3150'), '3150 still present');
+    check('§49 (b) no 12/13-week bag schedule wording remains (server)', !routesJs49.includes('12 weeks + 150') && !routesJs49.includes('week 13') && !catalogJs49.includes('12 weeks + 150') && !catalogJs49.includes('week 13'), 'old schedule wording still present');
+
+    // (a) Live bag issue at the new price.
+    const bagProv49 = await registerProvider('01049000049', 'nurse', { xff: '10.49.0.1' });
+    check('§49 (a) bag provider registered', bagProv49.regStatus === 201, JSON.stringify(bagProv49.reg));
+    const bagInt49 = await answerInterview(bagProv49.token, 'all-correct');
+    check('§49 (a) bag provider passes interview', bagInt49.submit?.status === 200 && bagInt49.submit?.json?.status === 'passed', JSON.stringify(bagInt49.submit?.json));
+    const bagVer49 = await verifyProvider(bagProv49.token, bagProv49.providerId, '01049000049', 'nurse');
+    check('§49 (a) bag provider verified', bagVer49.docs.ok === true && bagVer49.ver?.status === 200 && bagVer49.ver.json?.status === 'verified', JSON.stringify(bagVer49.ver?.json));
+    r = await req('POST', `/api/admin/providers/${bagProv49.providerId}/bag`, { token: adminToken, body: { action: 'issue' } });
+    check('§49 (a) admin issues a bag -> 201, 4000 EGP, active, 0 paid', r.status === 201 && r.json?.priceEgp === 4000 && r.json?.status === 'active' && r.json?.paidEgp === 0, JSON.stringify(r.json));
+    r = await req('GET', '/api/providers/bag', { token: bagProv49.token });
+    check('§49 (a) provider sees the bag (4000 / 0 paid / 4000 remaining)', r.status === 200 && r.json?.active?.remainingEgp === 4000, JSON.stringify(r.json));
+
+    // (a) Seeded second server: a bag with 3750 already paid (15 x 250)
+    // pays off EXACTLY with the 16th weekly installment of 250 through
+    // the real settlement path, and flips to status 'paid' — proving
+    // the 16-week schedule end to end (one settlement per provider per
+    // week, so the 16 deductions cannot be driven on one live server).
+    {
+      const DATA49 = path.join(__dirname, 'smoke-data-49.json');
+      if (fs.existsSync(DATA49)) fs.unlinkSync(DATA49);
+      const seed49 = {
+        bookings: { bk_seed_49: { id: 'bk_seed_49', kind: 'standard', status: 'released', releasedAt: new Date(Date.now() - 3 * 24 * 60 * 60 * 1000).toISOString(), settleableAt: null, providerId: 'prov_seed_49', patientPhone: '01000000001', serviceCode: 'standard', amountEgp: 450, baseEgp: 450, commissionBaseEgp: 450, providerShareEgp: 315, appShareEgp: 135, paymentMethod: 'instapay', cashCollectedByProvider: false, complaintStatus: null, circumventionHold: false } },
+        providers: { prov_seed_49: { id: 'prov_seed_49', demo: false, phone: '01000000002', name: 'Seed Provider 49', role: 'nurse', providerType: 'nurse', city: 'el-quseir', tier: 'Starter', status: 'verified', nationalIdLast4: '0002', licenseLast4: 'SEED', certificates: [{ name: 'BLS', verified: false }], courses: [], languageCertificates: [], extraLanguages: [], claimedLanguages: [], qualification: 'دبلوم فني تمريض', cv: { qualification: 'دبلوم فني تمريض', experienceYears: null, workplace: null, summary: null, languages: [] }, atsGates: { passed: true, failed: [] }, lastReevaluatedAt: new Date().toISOString(), interviewStatus: 'passed', interviewScore: 36, interviewPoints: 20, ratingAvg: null, completedVisits: 0, casesByWeek: {}, joinedAt: new Date().toISOString(), createdAt: new Date().toISOString(), warnings: [], suspended: false, permanentBan: false, documents: [], cvEvaluation: null, verifiedCertificates: 0 } },
+        bags: [{ id: 'bag_seed_49', providerId: 'prov_seed_49', priceEgp: 4000, paidEgp: 3750, status: 'active', installments: [], issuedAt: new Date().toISOString(), issuedBy: 'admin' }],
+        commissionBand: { index: 0, history: [], lastReviewMonth: new Date().toISOString().slice(0, 7) },
+      };
+      fs.writeFileSync(DATA49, JSON.stringify(seed49));
+      const env49 = { ...process.env, PORT: '3461', NODE_ENV: 'test', DATA_FILE: DATA49, MOCK_OTP: 'true', JWT_SECRET: 'smoke-test-secret', ADMIN_PIN: TEST_ADMIN_PIN, AUTO_RELEASE_MS: '1000', BOOKING_LIMIT_MAX: '1000', CANCEL_WINDOW_MS: '5000', MIN_VISIT_MS: '0', SWEEP_INTERVAL_MS: '3600000' };
+      let child49 = spawn('node', [path.join(__dirname, '..', 'server.js')], { env: env49, stdio: ['ignore', 'pipe', 'pipe'] });
+      const req49b = async (method, p, { token, body } = {}) => {
+        const headers = { 'Content-Type': 'application/json' };
+        if (token) headers.Authorization = `Bearer ${token}`;
+        const rr = await fetch('http://127.0.0.1:3461' + p, { method, headers, body: body ? JSON.stringify(body) : undefined });
+        let json = null; try { json = await rr.json(); } catch {}
+        return { status: rr.status, json };
+      };
+      try {
+        let up49 = false;
+        for (let i = 0; i < 40; i++) { try { const rr = await fetch('http://127.0.0.1:3461/health'); if (rr.ok) { up49 = true; break; } } catch {} await sleep(250); }
+        check('§49 (a) seeded second server starts', up49);
+        if (up49) {
+          const ar49 = await req49b('POST', '/api/admin/pin/verify', { body: { pin: TEST_ADMIN_PIN } });
+          const tok49b = ar49.json?.token;
+          check('§49 (a) seeded server admin login', ar49.status === 200 && !!tok49b, JSON.stringify(ar49.json));
+          r = await req49b('POST', '/api/jobs/sweep', { token: tok49b });
+          check('§49 (a) seeded sweep runs', r.status === 200 && r.json?.ok === true, JSON.stringify(r.json)?.slice(0, 200));
+          r = await req49b('GET', '/api/admin/settlements?providerId=prov_seed_49', { token: tok49b });
+          const stl49 = (r.json?.settlements || [])[0];
+          check('§49 (a) 16th installment: app owes 65 (315 - 250), bag 250 deducted, 0 remaining', !!stl49 && stl49.totals?.appOwesProviderEgp === 65 && stl49.totals?.providerOwesAppEgp === 0 && stl49.totals?.bagInstallmentEgp === 250 && stl49.totals?.bagRemainingEgp === 0 && stl49.totals?.bagId === 'bag_seed_49', JSON.stringify(stl49?.totals));
+          r = await req49b('GET', '/api/admin/bags', { token: tok49b });
+          const bagSeed49 = (r.json?.bags || []).find((b) => b.id === 'bag_seed_49');
+          check('§49 (a) bag after the 16th installment: 4000 paid, 0 remaining, status paid', !!bagSeed49 && bagSeed49.paidEgp === 4000 && bagSeed49.remainingEgp === 0 && bagSeed49.status === 'paid', JSON.stringify(bagSeed49));
+          r = await req49b('POST', '/api/jobs/sweep', { token: tok49b });
+          r = await req49b('GET', '/api/admin/settlements?providerId=prov_seed_49', { token: tok49b });
+          check('§49 (a) second sweep creates no second settlement (no double deduction)', (r.json?.settlements || []).length === 1, JSON.stringify({ count: (r.json?.settlements || []).length }));
+        }
+      } finally {
+        try { child49.kill('SIGTERM'); } catch {}
+        await sleep(500);
+        if (fs.existsSync(DATA49)) fs.unlinkSync(DATA49);
+      }
+    }
+
+    // (c) Client wiring: upload-on-select in both registration forms,
+    // pre-submit no-certificate message, no misleading display, plain
+    // file inputs (no <select> added).
+    check('§49 (c) web uploads certificates on selection (provider + doctor forms)', webJs49.includes('uploadRegCerts(input, "pr")') && webJs49.includes('uploadRegCerts(input, "dr")') && webJs49.includes('kind: "certificate", name: file.name, data'), 'upload-on-select wiring missing');
+    check('§49 (c) web submits uploaded document ids, not the file input', webJs49.includes('certificateDocumentIds: certDocs.map((d) => d.id)') && webJs49.includes('function uploadOneRegCert'), 'document-id submit missing');
+    check('§49 (c) pre-submit no-certificate message names the missing upload', webJs49.includes('لم تُرفَع أي شهادة بعد') && webJs49.includes('No certificate uploaded yet') && webJs49.includes('انتظر حتى يكتمل رفع الشهادة قبل الإرسال') && webJs49.includes('Wait for the certificate upload to finish before submitting'), 'pre-submit message missing');
+    check('§49 (c) no misleading previously-selected display remains', !webJs49.includes('regCertsPrev') && !webJs49.includes('ملفات اخترتها سابقًا') && !webJs49.includes('regCertsChosen'), 'stale display string remains');
+    check('§49 (c) uploaded list shows true state (uploaded / uploading / failed + retry)', webJs49.includes('t("regCertUploaded")') && webJs49.includes('t("regCertUploading")') && webJs49.includes('t("regCertFailed")') && webJs49.includes('retryRegCert'), 'true-state list missing');
+    check('§49 (c) registration forms still use a plain file input, no <select> added', webJs49.includes('<input type="file" id="prCerts"') && webJs49.includes('<input type="file" id="drCerts"') && (webJs49.match(/<select/g) || []).length === 6, 'file input changed or <select> added');
+
+    // (c) Server level: a genuinely-uploaded certificate document id
+    // passes the ATS gate and the document moves onto the provider
+    // record; a metadata filename alone, and a made-up id, fail it.
+    const certPhone49 = '01049000050';
+    await req('POST', '/api/otp/request', { xff: XFF49, body: { phone: certPhone49, channel: 'whatsapp' } });
+    const certCode49 = await mockCode(certPhone49);
+    const certV49 = await req('POST', '/api/otp/verify', { xff: XFF49, body: { phone: certPhone49, code: certCode49 } });
+    const certTok49 = certV49.json?.accessToken;
+    await req('POST', '/api/me/terms', { xff: XFF49, token: certTok49, body: { acceptedTerms: true, termsVersion: '1.1' } });
+    const up49 = await req('POST', '/api/me/documents', { xff: XFF49, token: certTok49, body: { kind: 'certificate', name: 'BLS', data: DOC_PDF } });
+    check('§49 (c) patient uploads a pre-registration certificate -> 201 with document id', up49.status === 201 && up49.json?.document?.kind === 'certificate' && !!up49.json?.document?.id, JSON.stringify(up49.json)?.slice(0, 200));
+    const certDocId49 = up49.json?.document?.id;
+    const reg49 = await req('POST', '/api/providers/register', { xff: XFF49, token: certTok49, body: { ...TERMS,
+      name: 'Cert Nurse 49', providerType: 'nurse', role: 'nurse', nationalId: '30304190100501', licenseNo: 'LIC-49050',
+      qualification: 'دبلوم فني تمريض', certificates: [{ name: 'BLS' }], certificateDocumentIds: [certDocId49], city: 'el-quseir',
+    } });
+    check('§49 (c) registration with a genuinely-uploaded certificate document id -> 201, gates passed', reg49.status === 201 && reg49.json?.atsGates?.passed === true, JSON.stringify(reg49.json)?.slice(0, 300));
+    const regTok49 = reg49.json?.tokens?.accessToken;
+    const me49 = await req('GET', '/api/providers/me', { token: regTok49 });
+    check('§49 (c) new provider record carries the certificate metadata from the uploaded document', (me49.json?.certificates || []).some((c) => c.name === 'BLS' && c.verified === false), JSON.stringify(me49.json?.certificates));
+    const docs49 = await req('GET', '/api/me/documents', { token: regTok49 });
+    check('§49 (c) provider documents list shows the moved certificate document', (docs49.json?.documents || []).some((d) => d.kind === 'certificate' && d.id === certDocId49), JSON.stringify((docs49.json?.documents || []).map((d) => ({ id: d.id, kind: d.kind }))));
+    const metaPhone49 = '01049000051';
+    await req('POST', '/api/otp/request', { xff: XFF49, body: { phone: metaPhone49, channel: 'whatsapp' } });
+    const metaCode49 = await mockCode(metaPhone49);
+    const metaV49 = await req('POST', '/api/otp/verify', { xff: XFF49, body: { phone: metaPhone49, code: metaCode49 } });
+    const metaTok49 = metaV49.json?.accessToken;
+    await req('POST', '/api/me/terms', { xff: XFF49, token: metaTok49, body: { acceptedTerms: true, termsVersion: '1.1' } });
+    r = await req('POST', '/api/providers/register', { xff: XFF49, token: metaTok49, body: { ...TERMS,
+      name: 'Meta Nurse 49', providerType: 'nurse', role: 'nurse', nationalId: '30304190100511', licenseNo: 'LIC-49051',
+      qualification: 'دبلوم فني تمريض', certificates: [{ name: 'BLS' }], city: 'el-quseir',
+    } });
+    check('§49 (c) registration with only a metadata filename (no uploaded document) -> 400 certificate gate', r.status === 400 && r.json?.error === 'ats_gate_failed' && (r.json?.failedGates || []).some((g) => g.gate === 'certificate'), JSON.stringify(r.json));
+    r = await req('POST', '/api/providers/register', { xff: XFF49, token: metaTok49, body: { ...TERMS,
+      name: 'Meta Nurse 49', providerType: 'nurse', role: 'nurse', nationalId: '30304190100511', licenseNo: 'LIC-49051',
+      qualification: 'دبلوم فني تمريض', certificates: [{ name: 'BLS' }], certificateDocumentIds: ['doc-made-up-49'], city: 'el-quseir',
+    } });
+    check('§49 (c) registration with a made-up certificate document id -> 400 certificate gate', r.status === 400 && r.json?.error === 'ats_gate_failed' && (r.json?.failedGates || []).some((g) => g.gate === 'certificate'), JSON.stringify(r.json));
   }
 
   // --- 14. logout / refresh revocation ---------------------------------

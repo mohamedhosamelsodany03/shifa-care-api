@@ -123,6 +123,14 @@ const server = app.listen(PORT, async () => {
     check('interview submit all-correct -> passed 36/36', r.status === 200 && r.body.status === 'passed' && r.body.total === 36 && typeof r.body.scores?.ethics === 'number', JSON.stringify(r.body).slice(0, 300));
     // Demo provider must be admin-verified before it can accept (v2.1.1
     // seed is pending/not_started; radar/accept require status=verified).
+    // v2.1.16 (audit A10, step 6): activation needs an admin-verified
+    // licence document + identity document first.
+    const DOC_INT = 'data:application/pdf;base64,' + Buffer.from('%PDF-fake').toString('base64');
+    const upLicInt = await call('POST', '/api/me/documents', { kind: 'licence', name: 'licence.pdf', data: DOC_INT }, provToken);
+    const upIdInt = await call('POST', '/api/me/documents', { kind: 'id', name: 'national-id.pdf', data: DOC_INT }, provToken);
+    const vLicInt = await call('POST', `/api/admin/providers/prov_demo_starter/documents/${upLicInt.body?.document?.id}/verify`, { verified: true, profession: 'nurse' }, adminToken);
+    const vIdInt = await call('POST', `/api/admin/providers/prov_demo_starter/documents/${upIdInt.body?.document?.id}/verify`, { verified: true }, adminToken);
+    check('demo starter licence + identity documents uploaded and admin-verified', upLicInt.status === 201 && upIdInt.status === 201 && vLicInt.status === 200 && vIdInt.status === 200, JSON.stringify({ upLicInt: upLicInt.status, upIdInt: upIdInt.status, vLicInt: vLicInt.status, vIdInt: vIdInt.status }));
     r = await call('POST', '/api/admin/providers/prov_demo_starter/verify', { role: 'nurse' }, adminToken);
     check('admin verifies demo starter as nurse', r.status === 200 && r.body.status === 'verified', JSON.stringify(r.body).slice(0, 200));
 
@@ -153,9 +161,17 @@ const server = app.listen(PORT, async () => {
 
     // postop via /bookings with frontend postop payload: v2.1.1 — no
     // distanceKm and no hotel -> 400 distance_required (no silent 0 km).
-    r = await call('POST', '/api/bookings', { ...TERMS, name: 'Postop', service: 'postop', operation: 'Appendectomy', paymentMethod: 'cash', charterAccepted: true }, patTokenEarly);
+    // v2.1.16 (A4 + A2/B1, step 3): postop is high-risk, so the main path
+    // needs consent against the postop risk text + an UPLOADED doctor
+    // order (+ date + licence) before the distance check runs.
+    const ORDER_DOC_JPEG_I = 'data:image/jpeg;base64,' + Buffer.from('fake-doctor-order-bytes').toString('base64');
+    const bootI = await call('GET', '/api/bootstrap');
+    const postopRiskI = bootI.body?.highRiskConsent?.risks?.postop;
+    const postopDocI = await call('POST', '/api/me/documents', { kind: 'doctor_order', name: 'doctor-order.jpg', data: ORDER_DOC_JPEG_I }, patTokenEarly);
+    const postopExtrasI = { doctorOrderDocumentId: postopDocI.body?.document?.id, doctorOrderDate: '2026-12-01', doctorOrderDoctorLicense: 'LIC-DR-12345', consentGiven: true, consentTextVersion: bootI.body?.highRiskConsent?.textVersion, consentTextHash: postopRiskI?.hash, consentRisksShown: 'postop' };
+    r = await call('POST', '/api/bookings', { ...TERMS, name: 'Postop', service: 'postop', operation: 'Appendectomy', paymentMethod: 'cash', charterAccepted: true, ...postopExtrasI }, patTokenEarly);
     check('postop via bookings without km -> 400 distance_required', r.status === 400 && r.body.error === 'distance_required', JSON.stringify(r.body).slice(0, 200));
-    r = await call('POST', '/api/bookings', { ...TERMS, name: 'Postop', service: 'postop', operation: 'Appendectomy', paymentMethod: 'cash', charterAccepted: true, distanceKm: 2 }, patTokenEarly);
+    r = await call('POST', '/api/bookings', { ...TERMS, name: 'Postop', service: 'postop', operation: 'Appendectomy', paymentMethod: 'cash', charterAccepted: true, distanceKm: 2, ...postopExtrasI }, patTokenEarly);
     check('postop via bookings with km 2 -> 201, 800', r.status === 201 && r.body.total === 800, JSON.stringify(r.body).slice(0, 200));
 
     // 7. legacy confirm paths
@@ -251,7 +267,7 @@ const server = app.listen(PORT, async () => {
     // the real HTTP endpoints complete / confirm / review / release).
     const pkgToday = new Date().toISOString().slice(0, 10);
     const pkgDay = (i) => new Date(new Date(pkgToday + 'T00:00:00Z').getTime() + i * 86400000).toISOString().slice(0, 10);
-    r = await call('POST', '/api/package-requests', { ...TERMS,
+    r = await call('POST', '/api/package-requests', { ...TERMS, healthDataConsent: true,
       patientName: 'Package Patient', packageType: 'package_technician_12',
       condition: 'After hip surgery', conditionItems: ['post_surgery'],
       diagnosis: 'Post hip replacement', treatment: 'Painkillers',
@@ -315,7 +331,7 @@ const server = app.listen(PORT, async () => {
     check('after rejection: final package-day line provider_owes_app (cash, settleable)', intLines2.some((l) => l.kind === 'package-day' && l.direction === 'provider_owes_app' && l.amountEgp === expApp1), JSON.stringify(intLines2));
     // Complaint refund on a package with UNWORKED extra days: only the
     // unreleased remainder is refunded (terms §12).
-    r = await call('POST', '/api/package-requests', { ...TERMS,
+    r = await call('POST', '/api/package-requests', { ...TERMS, healthDataConsent: true,
       patientName: 'Package Patient 2', packageType: 'package_technician_12',
       condition: 'Elderly care', conditionItems: ['elderly'],
       diagnosis: 'Old age, needs care', treatment: '—',
@@ -355,7 +371,7 @@ const server = app.listen(PORT, async () => {
     // Tourist package full cycle (USD, technician 12h, no extra days).
     // The demo starter passed the interview but never took the in-app
     // English test, so it has no badge and is NOT tourist-compatible.
-    r = await call('POST', '/api/package-requests', { ...TERMS,
+    r = await call('POST', '/api/package-requests', { ...TERMS, healthDataConsent: true,
       patientName: 'Tourist Patient', packageType: 'package_tourist_technician_12', currency: 'USD',
       condition: 'Post-surgery recovery', conditionItems: ['post_surgery'],
       diagnosis: 'Post hip replacement', treatment: 'Painkillers',
@@ -410,7 +426,7 @@ const server = app.listen(PORT, async () => {
     // Create a package via the API, then backdate its period in the
     // store (a real package that started 5 days ago) so 4 past dates
     // are loggable in one day.
-    r = await call('POST', '/api/package-requests', { ...TERMS,
+    r = await call('POST', '/api/package-requests', { ...TERMS, healthDataConsent: true,
       patientName: 'Bulk Patient', packageType: 'package_technician_12',
       condition: 'Recovery', conditionItems: ['post_surgery'],
       diagnosis: 'Post-op', treatment: 'Painkillers',

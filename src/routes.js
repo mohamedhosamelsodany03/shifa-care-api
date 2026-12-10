@@ -85,6 +85,20 @@ function termsAccepted(body) {
 function termsError(res) {
   return bad(res, 400, `You must read and accept the current Terms & Conditions (version ${config.termsVersion}) before continuing.`, { termsVersion: config.termsVersion });
 }
+// v2.1.16 (audit A6, step 4) — separate, explicit health-data consent
+// (audit's exact wording, shown unchecked in the client): registration
+// and package requests carry health data (diagnosis, medications,
+// notes), so both require healthDataConsent=true. Stored alongside the
+// terms record on the user, and on the package request itself.
+function healthDataConsentAccepted(body) {
+  return body && body.healthDataConsent === true;
+}
+function healthDataConsentError(res) {
+  return bad(res, 400, 'يجب الموافقة على معالجة البيانات الصحية قبل المتابعة — أوافق على معالجة بياناتي الصحية (التشخيص والأدوية والملاحظات) لغرض تقديم الخدمة فقط، وتخزينها على خوادم خارج مصر، وفق سياسة الخصوصية. (healthDataConsent=true)', { error: 'health_data_consent_required' });
+}
+function buildHealthDataConsent() {
+  return { given: true, at: nowIso(), textVersion: config.termsVersion };
+}
 function recordTermsAcceptance(phone) {
   const u = store.data.users[phone] || (store.data.users[phone] = { phone, createdAt: nowIso() });
   u.termsAcceptedVersion = config.termsVersion;
@@ -148,11 +162,73 @@ function escapeHtml(v) {
 // explicit written consent (consentGiven=true) before booking a
 // high-risk service. Returns true when the request must be rejected
 // (response already sent). Standard services are unaffected.
+// v2.1.16 (audit B1, step 3) — the consent must name the EXACT risk text
+// the patient was shown: consentTextVersion must be the current consent
+// version ('1.1'), consentTextHash must equal riskTextHash(serviceCode)
+// over the binding Arabic text, and consentRisksShown must name the
+// service ('package' for high-risk monthly packages). A bare
+// consentGiven=true no longer passes. Stored shape (see
+// buildHighRiskConsent): { given, at, textVersion, textHash, risksShown }.
+function buildHighRiskConsent(serviceCode) {
+  return { given: true, at: nowIso(), textVersion: cat.HIGH_RISK_CONSENT_VERSION, textHash: cat.riskTextHash(serviceCode), risksShown: serviceCode };
+}
 function requireHighRiskConsent(req, res, serviceCode) {
-  if (!cat.isHighRiskService(serviceCode)) return false;
-  if (req.body?.consentGiven === true) return false;
-  res.status(400).json({ error: 'explicit_consent_required', message: 'هذه الخدمة عالية الخطورة وتتطلب موافقة كتابية صريحة من المريض قبل الحجز.' });
-  return true;
+  if (serviceCode !== 'package' && !cat.isHighRiskService(serviceCode)) return false;
+  const c = req.body || {};
+  if (c.consentGiven !== true) {
+    res.status(400).json({ error: 'explicit_consent_required', message: 'هذه الخدمة عالية الخطورة وتتطلب موافقة كتابية صريحة من المريض قبل الحجز. (consentGiven=true)' });
+    return true;
+  }
+  if (c.consentTextVersion !== cat.HIGH_RISK_CONSENT_VERSION) {
+    res.status(400).json({ error: 'explicit_consent_required', message: `Consent must name the current risk text (consentTextVersion must be ${cat.HIGH_RISK_CONSENT_VERSION}).` });
+    return true;
+  }
+  if (c.consentTextHash !== cat.riskTextHash(serviceCode) || c.consentRisksShown !== serviceCode) {
+    res.status(400).json({ error: 'explicit_consent_required', message: 'Consent must carry the current risk-text hash for this service (consentTextHash / consentRisksShown must match the risk text shown).' });
+    return true;
+  }
+  return false;
+}
+// v2.1.16 (audit A2, step 3) — a doctor-order document lives on the
+// PATIENT's own record (POST /me/documents, kind 'doctor_order').
+// A booking may only reference a document that actually exists there;
+// a wound photo lives on the PROVIDER's record (kind 'wound_photo').
+function findPatientDocument(patientPhone, docId, kind) {
+  const u = store.data.users[patientPhone];
+  if (!u || !Array.isArray(u.documents)) return null;
+  return u.documents.find((d) => d.id === docId && (!kind || d.kind === kind)) || null;
+}
+function findProviderDocument(providerId, docId, kind) {
+  const p = store.data.providers[providerId];
+  if (!p || !Array.isArray(p.documents)) return null;
+  return p.documents.find((d) => d.id === docId && (!kind || d.kind === kind)) || null;
+}
+function isValidOrderDate(s) {
+  if (typeof s !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
+  const d = new Date(`${s}T00:00:00Z`);
+  return Number.isFinite(d.getTime()) && d.toISOString().slice(0, 10) === s;
+}
+// Validates the uploaded doctor-order document reference + the order date
+// + the ordering doctor's licence number. Sends the 400 and returns null
+// on failure; returns { documentId, date, license } on success.
+function validateDoctorOrder(req, res, patientPhone) {
+  const body = req.body || {};
+  const documentId = String(body.doctorOrderDocumentId || '').trim();
+  if (!documentId) return bad(res, 400, 'This service requires an uploaded written doctor order document (doctorOrderDocumentId). Upload the order first (POST /me/documents, kind doctor_order).');
+  if (!findPatientDocument(patientPhone, documentId, 'doctor_order')) return bad(res, 400, 'doctorOrderDocumentId does not match any uploaded doctor-order document for this patient.');
+  const date = String(body.doctorOrderDate || '').trim();
+  if (!isValidOrderDate(date)) return bad(res, 400, 'doctorOrderDate must be a valid YYYY-MM-DD date.');
+  const license = String(body.doctorOrderDoctorLicense || '').trim();
+  if (!license) return bad(res, 400, 'doctorOrderDoctorLicense (the ordering doctor\u2019s licence number) is required.');
+  return { documentId, date, license: license.slice(0, 80) };
+}
+// v2.1.16 (audit B2, step 3) — a wound photo is required before
+// completing a wound-related visit: NPWT, and any service whose catalog
+// entry sets requires_wound_photo (the dressing services).
+function needsWoundPhotoAtCompletion(b) {
+  if (!b) return false;
+  if (b.serviceCode === 'npwt') return true;
+  return !!(cat.SERVICES[b.serviceCode] && cat.SERVICES[b.serviceCode].requires_wound_photo === true);
 }
 // ---------------------------------------------------------------- v2.1.2 — languages, documents, receipts
 // Language list (data-driven: admin can add languages; a language is
@@ -342,8 +418,9 @@ function isSettleableBooking(b, nowMs) {
 //     still holds the cash, so the provider OWES the app the FULL
 //     refund (refundEgp = provider share + app share). provOwes +=
 //     refundEgp at the next settlement (never a deduction).
-//   - NON-CASH, settled: the app refunds from escrow and claws back
-//     only the provider share already paid (appOwes -= providerShare).
+//   - NON-CASH, settled: the refund is recorded against the ledger
+//     release and claws back only the provider share already released
+//     (appOwes -= providerShare).
 //   - NON-CASH, not settled: zero financial effect — the share was
 //     never paid, so there is nothing to claw back (the adjustment is
 //     still recorded, for the audit trail).
@@ -449,9 +526,10 @@ function packageDayReleasable(d) {
   return false;
 }
 // ---------------------------------------------------------------- v2.1.14 — provider bag
-// Owner decision 29 Nov 2026: the app sells the 10-visit bag to the
-// provider for 3,150 EGP, repaid from Thursday settlements: 250/week
-// for 12 weeks + 150 in week 13. The bag stays APP property until
+// Owner decision 29 Nov 2026; price updated to 4,000 EGP by owner
+// decision 2 Dec 2026: the app sells the 10-visit bag to the provider
+// for 4,000 EGP, repaid from Thursday settlements: 250/week for
+// 16 weeks (16 × 250 = 4,000 exactly). The bag stays APP property until
 // fully paid. If the provider leaves before payoff they return the bag
 // (status 'returned', installments stop) or the remainder is deducted
 // from their final settlement (status 'forfeit' — a one-time debt
@@ -465,7 +543,12 @@ function bagRemaining(bag) {
 function bagNextAmount(bag) {
   const remaining = bagRemaining(bag);
   if (remaining <= 0) return 0;
-  const fullWeeks = cat.BAG_WEEKLY_INSTALLMENT_EGP * cat.BAG_INSTALLMENT_WEEKS; // 3000
+  // v2.1.16: 16 × 250 = 4,000, so paid >= fullWeeks (4,000) implies
+  // remaining 0 and the early return above already fired — the
+  // final-week branch below is unreachable on consistent data, and
+  // Math.min(remaining, …) caps it at the true remainder in any case.
+  // BAG_FINAL_WEEK_EGP stays 250 (one normal week), never more.
+  const fullWeeks = cat.BAG_WEEKLY_INSTALLMENT_EGP * cat.BAG_INSTALLMENT_WEEKS; // 4000
   return Math.min(remaining, (bag.paidEgp || 0) >= fullWeeks ? cat.BAG_FINAL_WEEK_EGP : cat.BAG_WEEKLY_INSTALLMENT_EGP);
 }
 function publicBag(bag) {
@@ -1164,9 +1247,11 @@ function maybeIssueVouchers(patientPhone) {
 }
 
 // ------------------------------------------------------------------ v2.1.3
-// Monthly packages (see src/catalog.js MONTHLY_PACKAGES). Money rule:
-// the full month is paid upfront into escrow; the nurse is paid WEEKLY at
-// Thursday settlement for COMPLETED days only. A completed day's share is
+// Monthly packages (see src/catalog.js MONTHLY_PACKAGES). Money rule
+// (RECORDS ONLY — no money is held by the app): the full month is paid
+// upfront (cash at the first visit, or InstaPay to the announced payment
+// number); the nurse is paid WEEKLY at Thursday settlement for
+// COMPLETED days only. A completed day's share is
 // released by settlePackageDays() (called from the sweep, before
 // generateSettlements so the week's settlement records include it).
 // The final release (releasePackageBooking) only releases the days that
@@ -1177,6 +1262,18 @@ function maybeIssueVouchers(patientPhone) {
 // only the UNRELEASED remainder is refunded on complaint/cancel.
 function packageTypeOf(code) { return cat.MONTHLY_PACKAGES[code] || cat.TOURIST_PACKAGES[code] || null; }
 function packageFamily(pkg) { return pkg && pkg.kind === 'tourist' ? 'tourist' : 'local'; }
+// v2.1.16 (audit A3, 10 Dec 2026) — a monthly package is HIGH-RISK when
+// its care needs include a urinary catheter or IV fluids/medication,
+// or when its care level is specialist: the patient must supply a
+// doctor-order document reference (doctorOrderDocumentId) AND a recorded
+// explicit consent BEFORE any quote is issued, and every logged package
+// day needs the high-risk safety checklist. Checked at request creation
+// AND at quote time (the admin may raise the level in the quote, so the
+// final package — not just the requested one — must pass the gates).
+function packageNeedsHighRiskGates(needs, level) {
+  const n = Array.isArray(needs) ? needs : [];
+  return n.includes('catheter') || n.includes('iv') || level === 'specialist';
+}
 // EGP per 1 unit of the booking currency (tourist packages settle in EGP;
 // the ledger, wallet and refunds are all EGP — the foreign amount is
 // carried alongside for display, exactly like tourist bookings).
@@ -1338,7 +1435,7 @@ function releasePackageBooking(b, mode) {
       store.audit('bonus.earned', p.id, { bookingId: b.id, month: key, cases: vb.cases, bonusEgp: vb.bonusEgp, title: vb.title, paused: vb.paused });
     }
   }
-  store.audit('escrow.released', b.providerId || 'system', { bookingId: b.id, kind: 'package', mode, providerShareEgp: b.providerShareEgp, appShareEgp: b.appShareEgp });
+  store.audit('ledger.released', b.providerId || 'system', { bookingId: b.id, kind: 'package', mode, providerShareEgp: b.providerShareEgp, appShareEgp: b.appShareEgp });
   if (b.patientPhone) maybeIssueVouchers(b.patientPhone);
   store.save();
 }
@@ -1370,27 +1467,33 @@ function findVoucher(patientPhone, amountEgp) {
 function refundAmount(b) {
   return b.amountPayableEgp != null ? b.amountPayableEgp : b.amountEgp;
 }
-// ---------------------------------------------------------------- escrow
-// v2.0.1 — TWO-STAGE ESCROW (settled decision, 24 Nov 2026):
-//   Stage 1 (provisional release): the held amount is released to the
-//     provider's wallet as soon as the client confirms completion AND
-//     reviews, OR 1 hour after patient confirmation with no review and no
-//     complaint (auto-release sweep). Status becomes released/auto_released.
-//   Stage 2 (final settlement): the released amount is NOT payable in the
-//     Thursday settlement until the 24-hour complaint window ends
-//     (complaintDeadline = patientConfirmedAt + 24h) with no open complaint,
-//     or until an open complaint is resolved by admin as REJECTED. While
-//     inside the window the wallet shows direction 'complaint_hold'.
-//     If admin accepts the complaint (accepted_refund) the booking becomes
-//     'refunded' and the full amount returns to the patient; the provider
-//     share is removed from the wallet.
+// ---------------------------------------------------------------- settlement ledger
+// v2.0.1 — TWO-STAGE SETTLEMENT LEDGER (settled decision, 24 Nov 2026).
+// RECORDS ONLY — no money moves here and no money is held by the app:
+// cash is paid by the patient to the provider at the visit, and InstaPay
+// goes to the announced payment number. The ledger only records who is
+// owed what, and when it becomes settleable:
+//   Stage 1 (provisional release): the visit's shares are recorded as
+//     released to the provider's wallet as soon as the client confirms
+//     completion AND reviews, OR 1 hour after patient confirmation with
+//     no review and no complaint (auto-release sweep). Status becomes
+//     released/auto_released.
+//   Stage 2 (final settlement): the released amount is NOT payable in
+//     the Thursday settlement until the 24-hour complaint window ends
+//     (complaintDeadline = patientConfirmedAt + 24h) with no open
+//     complaint, or until an open complaint is resolved by admin as
+//     REJECTED. While inside the window the wallet shows direction
+//     'complaint_hold'.
+//     If admin accepts the complaint (accepted_refund) the booking
+//     becomes 'refunded' and the full amount returns to the patient in
+//     the ledger; the provider share is removed from the wallet.
 //   Why two stages: the 1-hour auto-release rule (client confirmed, no
 //   review) and the 24-hour complaint rule (client may still complain)
-//   would otherwise contradict each other — the money "moves" at 1 hour
-//   but only becomes spendable/settleable after 24 hours. Cash collected
-//   by hand follows the same hold: the app share the provider owes is only
-//   due at Thursday settlement once the window has closed or the complaint
-//   was rejected.
+//   would otherwise contradict each other — the ledger entry "moves" at
+//   1 hour but only becomes spendable/settleable after 24 hours. Cash
+//   collected by hand follows the same hold: the app share the provider
+//   owes is only due at Thursday settlement once the window has closed
+//   or the complaint was rejected.
 //   Complaint FILING is only allowed inside the 24h window; an open
 //   complaint pauses final settlement indefinitely until admin resolves it
 //   (the window limits filing, not resolution time).
@@ -1464,7 +1567,7 @@ function releaseBooking(b, mode) {
   b.releasedAt = nowIso();
   b.releaseMode = mode;
   // Final settlement only after the 24h complaint window (set at patient
-  // confirmation) — see the two-stage escrow comment above.
+  // confirmation) — see the two-stage settlement-ledger comment above.
   b.settleableAt = b.complaintDeadline || null;
   if (p) {
     p.completedVisits = (p.completedVisits || 0) + 1;
@@ -1484,7 +1587,7 @@ function releaseBooking(b, mode) {
       store.audit('bonus.earned', p.id, { bookingId: b.id, month: key, cases: vb.cases, bonusEgp: vb.bonusEgp, title: vb.title, paused: vb.paused });
     }
   }
-  store.audit('escrow.released', b.providerId || 'system', { bookingId: b.id, mode, totalEgp: total, appShareEgp: b.appShareEgp, providerShareEgp: b.providerShareEgp, voucherDiscountEgp: b.voucherDiscountEgp || 0, firstVisitDiscountEgp: b.firstVisitDiscountEgp || 0, launchOffer: offerRef != null, launchOfferTopupEgp: b.launchOfferTopupEgp || 0 });
+  store.audit('ledger.released', b.providerId || 'system', { bookingId: b.id, mode, totalEgp: total, appShareEgp: b.appShareEgp, providerShareEgp: b.providerShareEgp, voucherDiscountEgp: b.voucherDiscountEgp || 0, firstVisitDiscountEgp: b.firstVisitDiscountEgp || 0, launchOffer: offerRef != null, launchOfferTopupEgp: b.launchOfferTopupEgp || 0 });
   // Loyalty voucher: every 4th completed paid visit issues one.
   if (b.patientPhone) maybeIssueVouchers(b.patientPhone);
   // v2.1.14 — referral reward: the referred patient's FIRST released
@@ -1496,6 +1599,31 @@ function releaseBooking(b, mode) {
 // the business runs on Egyptian time, not UTC).
 function cairoDateStr(d = new Date()) { return d.toLocaleDateString('en-CA', { timeZone: 'Africa/Cairo' }); } // 'YYYY-MM-DD'
 function cairoWeekdayShort(d = new Date()) { return d.toLocaleDateString('en-US', { timeZone: 'Africa/Cairo', weekday: 'short' }); } // 'Thu'
+
+// v2.1.16 (audit B6, step 7) — admin complaint-decision deadline: 72
+// hours. An open complaint older than 72h without a decision is
+// ESCALATED automatically (escalated=true + escalatedAt + audit event
+// 'complaint.escalated'); settlement stays frozen until the admin
+// decides it (the resolve endpoint is unchanged). Runs in the sweep AND
+// on the admin complaints read, so the dashboard can never show an
+// overdue complaint as merely open. Idempotent: an escalated report is
+// never re-escalated.
+const COMPLAINT_DECISION_MS = 72 * 60 * 60 * 1000;
+function escalateOverdueComplaints() {
+  const now = Date.now();
+  const escalated = [];
+  for (const r of (store.data.safetyReports || [])) {
+    if (r.type !== 'complaint' || r.status !== 'open' || r.escalated) continue;
+    const atMs = new Date(r.at || 0).getTime();
+    if (!Number.isFinite(atMs) || now - atMs < COMPLAINT_DECISION_MS) continue;
+    r.escalated = true;
+    r.escalatedAt = nowIso();
+    store.audit('complaint.escalated', 'system', { reportId: r.id, bookingId: r.bookingId || null, openForMs: now - atMs, decisionDeadlineMs: COMPLAINT_DECISION_MS });
+    escalated.push(r.id);
+  }
+  if (escalated.length) store.save();
+  return escalated;
+}
 
 async function sweepAutoRelease() {
   // v2.1.12 — self-heal first: re-apply the store defaults so a partial
@@ -1509,6 +1637,9 @@ async function sweepAutoRelease() {
   const overdue = [];
   let notificationsSent = 0;
   let changed = false;
+  // v2.1.16 (audit B6, step 7) — escalate complaints open > 72h.
+  const complaintsEscalated = escalateOverdueComplaints();
+  if (complaintsEscalated.length) changed = true;
   // v2.0.9 — expire loyalty vouchers past their date; clear an expired
   // admin promo so tier rates resume.
   expireVouchers();
@@ -1599,8 +1730,8 @@ async function sweepAutoRelease() {
           await notify.notifyUser(b.patientPhone, {
             type: 'review_reminder', critical: true,
             titleAr: 'قيّم زيارتك', titleEn: 'Review your visit',
-            bodyAr: 'قيّم زيارتك خلال الساعة ليتم تحويل المبلغ لمقدم الخدمة — افتح التطبيق للتقييم.',
-            bodyEn: 'Please review your visit within the hour so the held amount is released to your provider.',
+            bodyAr: 'قيّم زيارتك خلال الساعة ليُسجَّل إتمامها في دفتر التسوية — افتح التطبيق للتقييم.',
+            bodyEn: 'Please review your visit within the hour so the visit is recorded as complete in the settlement ledger.',
             data: { bookingId: b.id },
             validUntilMs: new Date(b.patientConfirmedAt).getTime() + config.autoReleaseAfterMs,
           });
@@ -1658,7 +1789,7 @@ async function sweepAutoRelease() {
     changed = true;
   }
   if (released.length || overdue.length || changed) store.save();
-  return { released, overdue, notificationsSent, smsSent: fb.sent, smsFallbackAttempted: fb.attempted, settlementsGenerated: settlementsMade.length, packageDaysReleased: packageDaysReleased.length, commissionReview };
+  return { released, overdue, notificationsSent, smsSent: fb.sent, smsFallbackAttempted: fb.attempted, settlementsGenerated: settlementsMade.length, packageDaysReleased: packageDaysReleased.length, commissionReview, complaintsEscalated };
 }
 
 // ---------------------------------------------------------------- bootstrap
@@ -1681,6 +1812,9 @@ router.get('/bootstrap', (req, res) => {
       riskLevel: s.riskLevel || 'standard',
       category: s.category || 'nursing',
       requiresDoctorOrder: s.requiresDoctorOrder === true,
+      // v2.1.16 (audit B2, step 3): wound-photo services need a photo
+      // before completion (the client shows the upload in the visit UI).
+      requires_wound_photo: s.requires_wound_photo === true,
       // v2.1.13: nurse-only services (cannula + IV fluids) — assistants
       // never see or accept them (enforced in radar + accept).
       nurseOnly: s.nurseOnly === true,
@@ -1700,6 +1834,9 @@ router.get('/bootstrap', (req, res) => {
   const touristMap = { tourist_doctor: 'doctor', tourist_iv: 'iv', tourist_dressing: 'dressing', tourist_nurse: 'nurse' };
   const tourist = Object.values(cat.TOURIST_SERVICES).map((s) => ({
     id: touristMap[s.code] || s.code, code: s.code, name_en: s.name_en, name_ar: s.name_ar, usd: s.usd, eur: s.eur,
+    // v2.1.16 (audit A12/B1, step 3): the client needs the risk tier to
+    // show the order-upload + risk-text consent for tourist_iv.
+    riskLevel: s.riskLevel || 'standard',
   }));
   tourist.push({ id: 'urgent', code: 'tourist_urgent', name_en: 'Urgent surcharge', name_ar: 'طلب مستعجل (إضافة)', usd: cat.TOURIST_URGENT_EXTRA.usd, eur: cat.TOURIST_URGENT_EXTRA.eur, extra: true });
   res.json({
@@ -1734,6 +1871,14 @@ router.get('/bootstrap', (req, res) => {
     // v2.1.0 — high-risk tier (owner refinement 26 Nov 2026).
     highRiskServices: cat.HIGH_RISK_SERVICES,
     highRiskChecklist: cat.HIGH_RISK_CHECKLIST,
+    // v2.1.16 (audit B1, step 3) — the service-specific risk texts the
+    // patient must be shown BEFORE the consent checkbox, with the hash
+    // the client echoes back (the server rejects any other hash). The
+    // Arabic text is binding; the English is a translation.
+    highRiskConsent: {
+      textVersion: cat.HIGH_RISK_CONSENT_VERSION,
+      risks: Object.fromEntries(Object.keys(cat.HIGH_RISK_RISKS).map((code) => [code, { ...cat.riskTextFor(code), hash: cat.riskTextHash(code) }])),
+    },
     // v2.1.2 — languages + in-app language tests (owner decision 26 Nov
     // 2026): 7 seeded languages, testable only with a question bank.
     languages: languageList(),
@@ -2133,13 +2278,45 @@ router.post('/me/language-tests/:lang/submit', requireAuth, requireRole('provide
 const DOC_MAX_BYTES = 5 * 1024 * 1024; // 5 MB per file
 const DOC_MAX_FILES = 10;
 const DOC_MIMES = ['image/jpeg', 'image/png', 'application/pdf'];
-const DOC_KINDS = ['certificate', 'course', 'cv', 'licence', 'id', 'other'];
+const DOC_KINDS = ['certificate', 'course', 'cv', 'licence', 'id', 'doctor_order', 'wound_photo', 'other']; // v2.1.16 (audit A2/A3/A4): 'doctor_order' is the uploaded written doctor's order (or surgeon discharge/transfer order) a high-risk booking or package request references via doctorOrderDocumentId. v2.1.16 (audit B2, step 3): 'wound_photo' is a wound photo the provider uploads at the visit and references at completion via woundPhotoDocumentId.
 
-router.post('/me/documents', requireAuth, requireRole('provider'), (req, res) => {
-  const p = store.data.providers[req.user.providerId];
-  if (!p) return res.status(404).json({ error: 'not_found', message: 'Provider record not found.' });
+router.post('/me/documents', requireAuth, (req, res) => {
   const kind = String(req.body?.kind || '').toLowerCase();
   if (!DOC_KINDS.includes(kind)) return bad(res, 400, `kind must be one of: ${DOC_KINDS.join(', ')}.`);
+  // v2.1.16 (audit A2, step 3) — PATIENT upload path: a patient may
+  // upload ONLY a doctor-order document (for their own high-risk
+  // booking) or a pre-registration certificate (kind 'certificate').
+  // Both live on the patient's own user record, never on a provider
+  // record: a doctor order is referenced by a booking via its
+  // document id, and a pre-registration certificate is moved onto
+  // the new provider record by handleProviderRegister at registration
+  // (see the ATS gate there: a certificate counts ONLY as a genuinely
+  // uploaded document — a metadata filename alone never passes).
+  // Every other kind, including wound photos (taken by the provider
+  // at the visit), is provider-only.
+  if (req.user.role === 'patient') {
+    if (kind !== 'doctor_order' && kind !== 'certificate') return res.status(403).json({ error: 'forbidden', message: 'Patients may only upload a doctor order document (kind doctor_order) or a pre-registration certificate (kind certificate).' });
+    const u = store.data.users[req.user.phone] || (store.data.users[req.user.phone] = { phone: req.user.phone, createdAt: nowIso() });
+    const name = String(req.body?.name || '').trim().slice(0, 200);
+    if (!name) return bad(res, 400, 'name required (file name).');
+    if ((u.documents || []).length >= DOC_MAX_FILES) return res.status(409).json({ error: 'too_many_documents', message: `Maximum ${DOC_MAX_FILES} documents per patient.` });
+    const parsed = parseDataUrl(req.body?.data, { allowedMimes: DOC_MIMES, maxBytes: DOC_MAX_BYTES, label: 'Document' });
+    if (parsed.error) return bad(res, 400, parsed.error);
+    const doc = { id: newId('doc'), kind, name, size: parsed.size, mime: parsed.mime, data: parsed.data, uploadedAt: nowIso() };
+    u.documents = u.documents || [];
+    u.documents.push(doc);
+    store.audit('patient.document_uploaded', req.user.phone, { docId: doc.id, kind, name, size: doc.size });
+    store.save();
+    return res.status(201).json({
+      document: { id: doc.id, kind: doc.kind, name: doc.name, size: doc.size, mime: doc.mime, uploadedAt: doc.uploadedAt },
+      note: kind === 'certificate'
+        ? 'The certificate is stored with your account. Registration references it by this document id.'
+        : 'The doctor order is stored with your account. The booking references it by this document id.',
+    });
+  }
+  if (req.user.role !== 'provider') return res.status(403).json({ error: 'forbidden', message: 'Only patients (doctor order) and providers may upload documents.' });
+  const p = store.data.providers[req.user.providerId];
+  if (!p) return res.status(404).json({ error: 'not_found', message: 'Provider record not found.' });
   const name = String(req.body?.name || '').trim().slice(0, 200);
   if (!name) return bad(res, 400, 'name required (file name).');
   if ((p.documents || []).length >= DOC_MAX_FILES) return res.status(409).json({ error: 'too_many_documents', message: `Maximum ${DOC_MAX_FILES} documents per provider.` });
@@ -2168,11 +2345,22 @@ router.post('/me/documents', requireAuth, requireRole('provider'), (req, res) =>
   });
 });
 
-router.get('/me/documents', requireAuth, requireRole('provider'), (req, res) => {
+router.get('/me/documents', requireAuth, (req, res) => {
+  // v2.1.16 (audit A2, step 3) — patients list their own doctor-order
+  // documents (metadata only, never file content in the list).
+  if (req.user.role === 'patient') {
+    const u = store.data.users[req.user.phone] || {};
+    return res.json({
+      documents: (u.documents || []).map((d) => ({ id: d.id, kind: d.kind, name: d.name, size: d.size, mime: d.mime, uploadedAt: d.uploadedAt, verified: d.verified === true })),
+      evaluation: null,
+      limits: { maxBytesPerFile: DOC_MAX_BYTES, maxFiles: DOC_MAX_FILES, allowedMimes: DOC_MIMES },
+    });
+  }
+  if (req.user.role !== 'provider') return res.status(403).json({ error: 'forbidden', message: 'Only patients and providers have documents.' });
   const p = store.data.providers[req.user.providerId];
   if (!p) return res.status(404).json({ error: 'not_found', message: 'Provider record not found.' });
   res.json({
-    documents: (p.documents || []).map((d) => ({ id: d.id, kind: d.kind, name: d.name, size: d.size, mime: d.mime, uploadedAt: d.uploadedAt })),
+    documents: (p.documents || []).map((d) => ({ id: d.id, kind: d.kind, name: d.name, size: d.size, mime: d.mime, uploadedAt: d.uploadedAt, verified: d.verified === true })),
     evaluation: p.cvEvaluation || null,
     limits: { maxBytesPerFile: DOC_MAX_BYTES, maxFiles: DOC_MAX_FILES, allowedMimes: DOC_MIMES },
   });
@@ -2184,12 +2372,33 @@ router.get('/me/documents', requireAuth, requireRole('provider'), (req, res) => 
 // Deleting also removes the mirrored UNVERIFIED cert/course entry with
 // the same name, refreshes the CV evaluation and recomputes points.
 // Replace = delete then re-upload (keeps the 10-file cap working).
-router.delete('/me/documents/:id', requireAuth, requireRole('provider'), (req, res) => {
+router.delete('/me/documents/:id', requireAuth, (req, res) => {
+  // v2.1.16 (audit A2, step 3) — a patient may delete their own
+  // doctor-order document. (A booking that already references a deleted
+  // document fails its completion-time existence check, so deleting an
+  // order after booking blocks completion until a new order is uploaded
+  // and the booking is re-issued — by design, no silent substitution.)
+  if (req.user.role === 'patient') {
+    const u = store.data.users[req.user.phone] || {};
+    const doc = (u.documents || []).find((d) => d.id === req.params.id);
+    if (!doc) return res.status(404).json({ error: 'not_found', message: 'Document not found.' });
+    u.documents = (u.documents || []).filter((d) => d.id !== doc.id);
+    store.audit('patient.document_deleted', req.user.phone, { docId: doc.id, kind: doc.kind, name: doc.name });
+    store.save();
+    return res.json({ ok: true, documentId: doc.id, evaluation: null });
+  }
+  if (req.user.role !== 'provider') return res.status(403).json({ error: 'forbidden', message: 'Only patients and providers have documents.' });
   const p = store.data.providers[req.user.providerId];
   if (!p) return res.status(404).json({ error: 'not_found', message: 'Provider record not found.' });
   const doc = (p.documents || []).find((d) => d.id === req.params.id);
   if (!doc) return res.status(404).json({ error: 'not_found', message: 'Document not found.' });
   const isVerifiedName = (list) => (list || []).some((c) => c.name === doc.name && c.verified === true);
+  // v2.1.16 (audit A10, step 6): an admin-verified licence / identity
+  // document is the proof behind activation — it cannot be deleted.
+  // Ask the admin to unverify it first.
+  if (doc.verified === true) {
+    return res.status(409).json({ error: 'verified_document', message: 'This document is verified and cannot be deleted. Ask the admin to unverify it first.' });
+  }
   if (isVerifiedName(p.certificates) || isVerifiedName(p.courses)) {
     return res.status(409).json({ error: 'verified_document', message: 'This document is verified and cannot be deleted. Ask the admin to unverify it first.' });
   }
@@ -2210,7 +2419,83 @@ router.get('/admin/providers/:id/documents/:docId', requireAdmin, (req, res) => 
   const doc = (p.documents || []).find((d) => d.id === req.params.docId);
   if (!doc) return res.status(404).json({ error: 'not_found', message: 'Document not found.' });
   store.audit('admin.document_read', 'admin', { providerId: p.id, docId: doc.id, kind: doc.kind });
-  res.json({ id: doc.id, providerId: p.id, kind: doc.kind, name: doc.name, size: doc.size, mime: doc.mime, uploadedAt: doc.uploadedAt, data: doc.data });
+  res.json({ id: doc.id, providerId: p.id, kind: doc.kind, name: doc.name, size: doc.size, mime: doc.mime, uploadedAt: doc.uploadedAt, verified: doc.verified === true, verifiedAt: doc.verifiedAt || null, verifiedBy: doc.verifiedBy || null, verifiedProfession: doc.verifiedProfession || null, data: doc.data });
+});
+
+// v2.1.16 (audit A10/B13/B15, step 6) — admin verifies (or
+// un-verifies) ONE uploaded provider document, kind 'licence' or 'id'
+// only (certificates/courses use the credentials endpoint). The admin
+// must have READ the file first (GET .../documents/:docId above) —
+// this endpoint records that human review, it does not perform it.
+// Verification method is always 'admin-document-review': a human
+// admin reading the document. There is NO registry lookup.
+//   licence: stamps the provider record (licenseDocumentId,
+//     licenseVerifiedBy/At, licenseDocumentVerified, and the
+//     profession the document is for — licenseVerifiedProfession,
+//     default the provider's current type). Activation requires this
+//     stamp; a doctor/physio role change requires it for THAT
+//     profession (B13).
+//   id: stamps identityVerified (+By/At/DocumentId). Interview points
+//     count toward tiers only after this stamp (points.js, B15), so
+//     verifying the identity document recomputes points.
+// Un-verifying (verified:false) clears the stamp(s) that point at
+// this document. A verified document cannot be deleted by the
+// provider (see DELETE /me/documents/:id).
+router.post('/admin/providers/:id/documents/:docId/verify', requireAdmin, (req, res) => {
+  const p = store.data.providers[req.params.id];
+  if (!p) return res.status(404).json({ error: 'not_found', message: 'Provider not found.' });
+  const doc = (p.documents || []).find((d) => d.id === req.params.docId);
+  if (!doc) return res.status(404).json({ error: 'not_found', message: 'Document not found.' });
+  if (!['licence', 'id'].includes(doc.kind)) return bad(res, 400, "Only licence and identity (id) documents are verified here; certificates and courses use the credentials endpoint.");
+  const verified = req.body?.verified !== false;
+  if (verified) {
+    let profession = null;
+    if (doc.kind === 'licence') {
+      profession = String(req.body?.profession || p.providerType || p.role || '').trim();
+      if (!['assistant', 'nurse', 'doctor', 'physio'].includes(profession)) return bad(res, 400, 'profession must be assistant, nurse, doctor or physio.');
+    }
+    doc.verified = true;
+    doc.verifiedAt = nowIso();
+    doc.verifiedBy = 'admin-document-review';
+    if (profession) doc.verifiedProfession = profession;
+    if (doc.kind === 'licence') {
+      p.licenseDocumentId = doc.id;
+      p.licenseVerifiedBy = 'admin-document-review';
+      p.licenseVerifiedAt = nowIso();
+      p.licenseDocumentVerified = true;
+      p.licenseVerifiedProfession = profession;
+    } else {
+      p.identityDocumentId = doc.id;
+      p.identityVerifiedBy = 'admin-document-review';
+      p.identityVerifiedAt = nowIso();
+      p.identityVerified = true;
+    }
+    store.audit('admin.document_verified', 'admin', { providerId: p.id, docId: doc.id, kind: doc.kind, profession: profession || null, method: 'admin-document-review' });
+  } else {
+    doc.verified = false;
+    delete doc.verifiedAt;
+    delete doc.verifiedBy;
+    delete doc.verifiedProfession;
+    if (doc.kind === 'licence' && p.licenseDocumentId === doc.id) {
+      p.licenseDocumentId = null;
+      p.licenseVerifiedBy = null;
+      p.licenseVerifiedAt = null;
+      p.licenseDocumentVerified = false;
+      p.licenseVerifiedProfession = null;
+    }
+    if (doc.kind === 'id' && p.identityDocumentId === doc.id) {
+      p.identityDocumentId = null;
+      p.identityVerifiedBy = null;
+      p.identityVerifiedAt = null;
+      p.identityVerified = false;
+    }
+    store.audit('admin.document_unverified', 'admin', { providerId: p.id, docId: doc.id, kind: doc.kind });
+  }
+  // Identity verification may release held interview points (B15).
+  recomputeProviderPoints(p);
+  refreshCvEvaluation(p);
+  store.save();
+  res.json(store.publicProvider(p, { admin: true, points: p.points }));
 });
 
 // ---------------------------------------------------------------- v2.1.2 — admin review queue (applications)
@@ -2224,9 +2509,21 @@ function applicationView(p) {
     tier: p.tier, status: p.status, submittedAt: p.createdAt,
     rejectionReason: p.rejectionReason || null, rejectedAt: p.rejectedAt || null,
     interviewStatus: p.interviewStatus, interviewScore: p.interviewScore,
+    // v2.1.16 (audit A10/B13/B15, step 6): what the admin actually
+    // checked — unproctored interview, licence / identity document
+    // verification, pending doctor/physio role change.
+    interviewProctored: p.interviewProctored === true,
+    interviewHeld: !!(pts && pts.interviewHeld),
+    identityVerified: p.identityVerified === true,
+    licenseDocumentVerified: p.licenseDocumentVerified === true,
+    licenseVerifiedBy: p.licenseVerifiedBy || null,
+    licenseVerifiedAt: p.licenseVerifiedAt || null,
+    licenseVerifiedProfession: p.licenseVerifiedProfession || null,
+    specialty: p.specialty || (p.cv && p.cv.specialty) || null,
+    pendingRoleChange: p.pendingRoleChange || null,
     points: pts,
     cvEvaluation: p.cvEvaluation || evaluateProviderDocuments(p),
-    documents: (p.documents || []).map((d) => ({ id: d.id, kind: d.kind, name: d.name, size: d.size, mime: d.mime, uploadedAt: d.uploadedAt })),
+    documents: (p.documents || []).map((d) => ({ id: d.id, kind: d.kind, name: d.name, size: d.size, mime: d.mime, uploadedAt: d.uploadedAt, verified: d.verified === true })),
     certificates: p.certificates || [], courses: p.courses || [],
     languageBadges: p.languageBadges || {}, claimedLanguages: p.claimedLanguages || [],
   };
@@ -2249,6 +2546,12 @@ router.post('/admin/applications/:id/approve', requireAdmin, (req, res) => {
   // provider must never be activated on documents alone.
   if (p.interviewStatus !== 'passed') return res.status(409).json({ error: 'interview_required', message: 'Cannot approve: the provider has not passed the acceptance interview yet (interviewStatus must be passed).' });
   if (!p.licenseHash && !p.licenseLast4) return res.status(409).json({ error: 'license_required', message: 'Cannot approve: no licence on file for this provider.' });
+  // v2.1.16 (audit A10, step 6): activation requires the licence
+  // DOCUMENT uploaded and admin-verified, AND the identity document
+  // uploaded and admin-verified — for EVERY active provider. The
+  // licence number on file alone is never enough.
+  if (!licenceDocumentVerified(p)) return res.status(409).json({ error: 'license_document_required', message: 'Cannot approve: no admin-verified licence document on file. The provider must upload a licence document (kind licence) and the admin must verify it first.' });
+  if (!identityDocumentVerified(p)) return res.status(409).json({ error: 'identity_document_required', message: 'Cannot approve: no admin-verified identity document on file. The provider must upload an identity document (kind id) and the admin must verify it first.' });
   const reason = String(req.body?.reason || '').slice(0, 500) || null;
   p.status = 'verified';
   p.roleVerified = true;
@@ -2327,7 +2630,7 @@ router.post('/admin/bookings/:id/receipt/approve', requireAdmin, (req, res) => {
   b.receipt.note = String(req.body?.note || '').slice(0, 500) || null;
   b.receiptStatus = 'approved'; // v2.1.6 (C6)
   // v2.1.3 — a package booking held for receipt review starts once the
-  // receipt is approved (the month's escrow is then real).
+  // receipt is approved (the month's ledger record then becomes active).
   if (b.kind === 'package' && b.status === 'held') b.status = 'accepted';
   store.audit('admin.receipt_approved', 'admin', { bookingId: b.id });
   store.save();
@@ -2839,11 +3142,15 @@ router.post('/auth/register', (req, res) => {
   const password = req.body?.password;
   if (!validPassword(password)) return bad(res, 400, `Password must be at least ${PASSWORD_MIN_LENGTH} characters.`);
   if (!termsAccepted(req.body?.terms)) return termsError(res);
+  // v2.1.16 (audit A6, step 4) — registration collects health data
+  // (diagnosis / medications / notes in later bookings and packages),
+  // so the separate health-data consent is required too.
+  if (!healthDataConsentAccepted(req.body)) return healthDataConsentError(res);
   if (store.data.users[phone]) return res.status(409).json({ error: 'conflict', message: 'This phone number is already registered. Sign in instead.' });
   if (phoneRateLimitExceeded(phone, 'phoneRegisterLogins')) {
     return res.status(429).json({ error: 'rate_limited', message: 'Too many registration attempts for this number. Try again later.' });
   }
-  const userRec = { phone, createdAt: nowIso(), passwordHash: hashPassword(password), passwordSetAt: nowIso(), mustChangePassword: false, devices: [] };
+  const userRec = { phone, createdAt: nowIso(), passwordHash: hashPassword(password), passwordSetAt: nowIso(), mustChangePassword: false, devices: [], healthDataConsent: buildHealthDataConsent() };
   // v2.1.14 — referral: every user gets a unique referral code; a code
   // supplied at registration links the new patient to the referrer
   // (only while the referral offer is active; self-referral ignored).
@@ -3028,20 +3335,33 @@ router.post('/bookings', requireAuth, requireRole('patient'), (req, res) => {
   if (!b.patientName || typeof b.patientName !== 'string') return bad(res, 400, 'patientName required.');
   if (!b.serviceCode || !cat.SERVICES[b.serviceCode]) return bad(res, 400, 'Valid serviceCode required.');
   if (isReservedId(b.serviceCode)) return bad(res, 400, 'Valid serviceCode required.');
+  // v2.1.16 (audit A8, step 5) — video consultation is NOT bookable:
+  // the app has no video-call infrastructure at all (no call links, no
+  // doctor name/specialty/licence shown before payment). The catalog
+  // entry stays (450 EGP) for a future rebuild; new bookings are
+  // rejected here, and the client hides video from every picker.
+  if (b.serviceCode === 'video') return bad(res, 400, 'استشارة الفيديو غير متاحة حاليًا.');
   if (!['cash_receipt', 'instapay'].includes(b.paymentMethod)) return bad(res, 400, 'paymentMethod must be cash_receipt or instapay.');
   // v2.1.1 — explicit written consent (owner decision 26 Nov 2026,
   // after legal review): a high-risk service may not be booked without
   // the patient's explicit written consent (consentGiven=true).
   if (requireHighRiskConsent(req, res, b.serviceCode)) return;
-  // v2.1.0 — doctor's order gate (owner refinement 26 Nov 2026): HIGH-risk
-  // services (catheter insertion, Ryle insertion, tracheostomy care, IV
-  // infusion) AND suture removal require a written doctor order
-  // (ordering doctor name + order number). No order = no booking (400).
-  // The order is stored on the booking; for suture removal the provider
-  // must also confirm seeing it before completing the visit.
+  // v2.1.16 (audit A2, step 3) — doctor's order gate: HIGH-risk services
+  // need an UPLOADED doctor-order document (POST /me/documents, kind
+  // 'doctor_order') that actually exists, plus the order date and the
+  // ordering doctor's licence number. A free-text doctor name + order
+  // number no longer satisfies the gate — it is stored only as display
+  // info when the client sends it. Suture removal keeps its free-text
+  // gate: B3 (step 7) owns moving it to a document reference.
   const doctorOrder = b.doctorOrder && typeof b.doctorOrder === 'object' ? b.doctorOrder : null;
-  const orderOk = !!(doctorOrder && String(doctorOrder.doctorName || '').trim() && String(doctorOrder.orderNumber || '').trim());
-  if ((cat.isHighRiskService(b.serviceCode) || b.serviceCode === 'suture_removal') && !orderOk) {
+  const orderFreeText = doctorOrder && String(doctorOrder.doctorName || '').trim() && String(doctorOrder.orderNumber || '').trim()
+    ? { doctorName: String(doctorOrder.doctorName).trim().slice(0, 120), orderNumber: String(doctorOrder.orderNumber).trim().slice(0, 80) }
+    : null;
+  let orderDoc = null;
+  if (cat.isHighRiskService(b.serviceCode)) {
+    orderDoc = validateDoctorOrder(req, res, req.user.phone);
+    if (!orderDoc) return;
+  } else if (b.serviceCode === 'suture_removal' && !orderFreeText) {
     return bad(res, 400, 'This service requires a written doctor order (ordering doctor name + order number). No order = no booking.');
   }
   // Emergency triage — ANY danger sign rejects the booking (M13: a
@@ -3090,7 +3410,7 @@ router.post('/bookings', requireAuth, requireRole('patient'), (req, res) => {
     riskLevel: cat.SERVICES[b.serviceCode].riskLevel || 'standard',
     preferredProviderId: b.preferredProviderId || null,
     night: isNight(b.scheduledAt),
-    status: 'held', // escrow: money held in-app from booking
+    status: 'held', // ledger: booking recorded, awaiting provider acceptance (RECORDS ONLY — no money is held by the app)
     amountEgp: priced.totalEgp, baseEgp: priced.baseEgp, distanceFeeEgp: priced.distanceFeeEgp,
     // v2.1.13 (M33): commission base = service only; the distance fee
     // is pass-through, kept in full by the provider.
@@ -3104,16 +3424,23 @@ router.post('/bookings', requireAuth, requireRole('patient'), (req, res) => {
     paymentMethod: b.paymentMethod, respectCharterAccepted: true,
     payerRole: b.payerRole || null, // v2.1.13 (H6)
     termsAcceptedVersion: config.termsVersion, termsAcceptedAt: nowIso(),
-    // v2.1.0 — doctor's order (required for high-risk services + suture
-    // removal; recorded for catheter insertion and any other service that
-    // sends one). doctorOrderSeenByProvider is set by the provider during
-    // the visit (required before completing a suture-removal visit).
-    doctorOrder: orderOk ? { doctorName: String(doctorOrder.doctorName).trim().slice(0, 120), orderNumber: String(doctorOrder.orderNumber).trim().slice(0, 80) } : null,
-    doctorOrderConfirmed: b.doctorOrderConfirmed === true,
+    // v2.1.16 (audit A2, step 3) — the uploaded doctor-order document
+    // reference + order date + ordering doctor's licence. The free-text
+    // doctorOrder is display info only when the client sends it.
+    // doctorOrderConfirmed is NOT trusted from the client for high-risk
+    // services: only the provider's completion-time confirmation against
+    // the stored document counts (see complete-provider).
+    doctorOrder: orderFreeText,
+    doctorOrderDocumentId: orderDoc ? orderDoc.documentId : null,
+    doctorOrderDate: orderDoc ? orderDoc.date : null,
+    doctorOrderDoctorLicense: orderDoc ? orderDoc.license : null,
+    doctorOrderConfirmed: cat.isHighRiskService(b.serviceCode) ? false : b.doctorOrderConfirmed === true,
     doctorOrderSeenByProvider: false,
-    // v2.1.1 — explicit written consent for high-risk services (stored
-    // with the time it was given; null for standard services).
-    consent: cat.isHighRiskService(b.serviceCode) ? { given: true, at: nowIso(), version: '1.0' } : null,
+    // v2.1.16 (audit B1, step 3) — explicit written consent for high-risk
+    // services, stored with the risk text it was given against
+    // ({ given, at, textVersion, textHash, risksShown }); null for
+    // standard services.
+    consent: cat.isHighRiskService(b.serviceCode) ? buildHighRiskConsent(b.serviceCode) : null,
     triage: { dangerSigns: danger, notes: triage.notes ? capStr(triage.notes, 1000) : null },
     address: b.address ? capStr(b.address, 300) : null, scheduledAt: b.scheduledAt || null, notes: b.notes ? capStr(b.notes, 1000) : null,
     alternateContact: b.alternateContact || null, // admin-only if needed
@@ -3160,11 +3487,34 @@ router.get('/bookings/:id', requireAuth, (req, res) => {
   res.json(pubBooking(req, b, { includePaymentNumber: b.status !== 'held' && b.status !== 'cancelled' }));
 });
 
-// v2.0.1 — cancellation: the client may cancel ONLY within 15 minutes
-// of BOOKING CREATION (config.cancelWindowMs) and only while the booking
-// is 'held' or 'accepted'. After 15 minutes the server rejects the
+// v2.1.16 (audit A2, step 3) — the ASSIGNED provider (or the booking's
+// own patient) reads the uploaded doctor-order document WITH content,
+// so the provider confirms completion against the IMAGE, not a bare
+// boolean. Anyone else gets the radar view / 403 via canSeeBooking.
+router.get('/bookings/:id/doctor-order', requireAuth, (req, res) => {
+  const b = loadBooking(req, res);
+  if (!b) return;
+  if (!canSeeBooking(req, b)) return res.status(403).json({ error: 'forbidden', message: 'This booking does not belong to you.' });
+  if (!b.doctorOrderDocumentId) return res.status(404).json({ error: 'not_found', message: 'This booking has no doctor-order document.' });
+  const doc = findPatientDocument(b.patientPhone, b.doctorOrderDocumentId, 'doctor_order');
+  if (!doc) return res.status(404).json({ error: 'not_found', message: 'The doctor-order document is no longer on file.' });
+  store.audit('booking.doctor_order_read', req.user.phone, { bookingId: b.id, docId: doc.id });
+  res.json({ id: doc.id, bookingId: b.id, kind: doc.kind, name: doc.name, size: doc.size, mime: doc.mime, uploadedAt: doc.uploadedAt, data: doc.data, orderDate: b.doctorOrderDate || null, doctorLicense: b.doctorOrderDoctorLicense || null });
+});
+
+// v2.0.1 — cancellation: the client may cancel a PENDING booking (held,
+// not yet accepted) at any time. Once a provider has ACCEPTED, the client
+// may cancel ONLY within 15 minutes of ACCEPTANCE (config.cancelWindowMs
+// measured from b.acceptedAt, falling back to b.createdAt for records
+// accepted before this rule). After the window the server rejects the
 // cancellation (409 cancel_window_closed). An early cancellation refunds
-// the full held amount (refundEgp = amountEgp).
+// the full amount the patient actually paid (refundEgp = amountEgp) —
+// InstaPay refunds are reviewed within 3 working days and transferred
+// to the same number by the administration (manual); a cash booking
+// needs no refund (terms §4).
+// v2.1.16 (audit B6, step 7) — the window runs from ACCEPTANCE, not
+// creation: the old code measured from createdAt, so a booking accepted
+// late was un-cancellable at once. Terms §6 states the acceptance rule.
 router.post('/bookings/:id/cancel', requireAuth, requireRole('patient'), (req, res) => {
   const b = loadBooking(req, res);
   if (!b) return;
@@ -3195,12 +3545,13 @@ router.post('/bookings/:id/cancel', requireAuth, requireRole('patient'), (req, r
     // reversing adjustment (for a cash package the provider holds the
     // cash, so the full refund is owed back to the app; for a non-cash
     // package the adjustment is a record with no financial effect —
-    // the refund comes out of escrow) and any voucher is restored.
+    // the refund is a ledger record with no financial effect — no money
+    // is held by the app) and any voucher is restored.
     if (b.providerId) createSettlementAdjustment(b.providerId, b, 'package_cancel', { providerShareEgp: 0, appShareEgp: 0, refundEgp: b.refundEgp, settledProviderShareEgp: 0 });
     restoreVoucher(b);
     store.audit('booking.cancelled', req.user.phone, { bookingId: b.id, kind: 'package', refundEgp: b.refundEgp, beforeStart });
     store.save();
-    res.json({ ...pubBooking(req, b, { includePaymentNumber: false }), note: beforeStart ? 'Cancelled before the package start date — the full held amount is refunded.' : 'Cancelled after the start — the remaining days are refunded at the package daily rate.' });
+    res.json({ ...pubBooking(req, b, { includePaymentNumber: false }), note: beforeStart ? 'تم إلغاء الباقة قبل بدئها. إن كنت دفعت عبر InstaPay، يُراجَع طلب الاسترداد (المبلغ كاملًا) خلال 3 أيام عمل ويُحوَّل المبلغ إلى نفس الرقم؛ حجز الكاش لا يستلزم استردادًا.' : 'تم إلغاء الباقة بعد بدئها. إن كنت دفعت عبر InstaPay، يُراجَع طلب الاسترداد (الأيام المتبقية بسعر اليوم) خلال 3 أيام عمل ويُحوَّل المبلغ إلى نفس الرقم؛ حجز الكاش لا يستلزم استردادًا.' });
     return;
   }
   // v2.1.13 (B4): a PENDING booking (held, not yet accepted) can be
@@ -3208,9 +3559,12 @@ router.post('/bookings/:id/cancel', requireAuth, requireRole('patient'), (req, r
   // provider has accepted. A pending booking has no provider yet, so
   // cancelling it costs nobody anything.
   if (b.status === 'accepted') {
-    const deadline = new Date(b.createdAt).getTime() + config.cancelWindowMs;
+    // v2.1.16 (audit B6, step 7) — 15 minutes from ACCEPTANCE
+    // (acceptedAt; createdAt is only the fallback for pre-change records).
+    const acceptMs = new Date(b.acceptedAt || b.createdAt).getTime();
+    const deadline = acceptMs + config.cancelWindowMs;
     if (Date.now() > deadline) {
-      return res.status(409).json({ error: 'cancel_window_closed', message: 'Cancellation is only allowed within 15 minutes of booking once a provider has accepted. The 15-minute window has passed.', cancelDeadline: new Date(deadline).toISOString() });
+      return res.status(409).json({ error: 'cancel_window_closed', message: 'Cancellation is only allowed within 15 minutes after a provider accepts. The 15-minute window has passed.', cancelDeadline: new Date(deadline).toISOString() });
     }
   }
   b.status = 'cancelled';
@@ -3220,7 +3574,11 @@ router.post('/bookings/:id/cancel', requireAuth, requireRole('patient'), (req, r
   restoreVoucher(b); // v2.1.13 (M30): a cancelled booking's voucher goes back to the patient
   store.audit('booking.cancelled', req.user.phone, { bookingId: b.id, refundEgp: b.refundEgp, wasAccepted: !!b.providerId });
   store.save();
-  res.json({ ...pubBooking(req, b, { includePaymentNumber: false }), note: b.providerId ? 'Cancelled within the 15-minute window — the full held amount is refunded.' : 'Cancelled before any provider accepted — the full held amount is refunded.' });
+  // v2.1.16 (audit A5, step 4) — the refund text is the audit's wording:
+  // InstaPay refunds are reviewed within 3 working days and transferred
+  // to the same number by the app administration (manual — no automated
+  // payout exists yet); a cash booking needs no refund.
+  res.json({ ...pubBooking(req, b, { includePaymentNumber: false }), note: 'تم إلغاء الحجز. إن كنت دفعت عبر InstaPay، يُراجَع طلب الاسترداد خلال 3 أيام عمل ويُحوَّل المبلغ إلى نفس الرقم؛ حجز الكاش لا يستلزم استردادًا.' });
 });
 
 router.post('/bookings/:id/confirm-patient', requireAuth, requireRole('patient'), (req, res) => {
@@ -3235,7 +3593,7 @@ router.post('/bookings/:id/confirm-patient', requireAuth, requireRole('patient')
   b.settleableAt = b.complaintDeadline;
   store.audit('booking.patient_confirmed', req.user.phone, { bookingId: b.id, complaintDeadline: b.complaintDeadline });
   store.save();
-  res.json({ ...pubBooking(req, b, { includePaymentNumber: true }), note: 'If no review is submitted within 1 hour and there is no complaint, the held amount is released automatically (provisional). It becomes finally settleable only after the 24-hour complaint window ends with no open complaint.' });
+  res.json({ ...pubBooking(req, b, { includePaymentNumber: true }), note: 'If no review is submitted within 1 hour and there is no complaint, the visit is recorded as released in the settlement ledger (records only — no money is held by the app). It becomes finally settleable only after the 24-hour complaint window ends with no open complaint.' });
 });
 
 router.post('/bookings/:id/review', requireAuth, requireRole('patient'), (req, res) => {
@@ -3279,10 +3637,10 @@ router.post('/bookings/:id/review', requireAuth, requireRole('patient'), (req, r
     // release — status stays 'reviewed' until admin resolves it (the
     // sweep releases it once the hold is cleared).
     store.save();
-    return res.json({ ...pubBooking(req, b, { includePaymentNumber: true }), note: b.circumventionHold ? 'Review recorded. The payout is held for admin review because you reported a request to deal outside the app.' : 'Review recorded. Release is paused while your complaint is under review.' });
+    return res.json({ ...pubBooking(req, b, { includePaymentNumber: true }), note: b.circumventionHold ? 'Review recorded. The visit\u2019s settlement is paused for admin review because you reported a request to deal outside the app.' : 'Review recorded. The settlement release is paused while your complaint is under review.' });
   }
   if (b.kind === 'package') releasePackageBooking(b, 'reviewed'); // v2.1.3 — package final release is per-day, never a lump sum
-  else releaseBooking(b, 'reviewed'); // review releases the held amount at once (provisional; final settlement after the 24h complaint window)
+  else releaseBooking(b, 'reviewed'); // review marks the visit released in the settlement ledger at once (provisional; final settlement after the 24h complaint window)
   res.json(pubBooking(req, b, { includePaymentNumber: true }));
 });
 
@@ -3460,7 +3818,7 @@ router.post('/bookings/:id/cash-collected', requireAuth, requireRole('provider')
   res.json(pubBooking(req, b, { includePaymentNumber: true }));
 });
 
-// Manual + scheduled escrow sweep (admin only via HTTP; interval calls it directly).
+// Manual + scheduled settlement-ledger sweep (admin only via HTTP; interval calls it directly).
 // v2.1.0 — the sweep is async now (review reminder + settlement
 // notifications + SMS fallback pass).
 router.post('/jobs/sweep', requireAdmin, async (req, res) => {
@@ -3490,7 +3848,8 @@ router.post('/admin/commission/review', requireAdmin, (req, res) => {
 // Monthly packages — quote-based pricing (owner-approved 26 Nov 2026).
 // Flow: patient submits a package request (case assessment) → admin
 // reviews and sets the final price (written quote) + assigns the provider
-// → patient accepts (full month paid upfront into escrow) or declines.
+// → patient accepts (full month paid upfront — cash at the first visit,
+// or InstaPay to the announced payment number) or declines.
 // Catalog prices are INDICATIVE ("starting from") — never the final
 // price. No loyalty vouchers on packages (the "بدل" offer price is
 // already the discount). The booking records the 4-extra-days option
@@ -3520,6 +3879,14 @@ function normalizePackageRequest(raw, req) {
     treatment: String(b.treatment || '').trim(),
     needs: Array.isArray(b.needs) ? b.needs.map((x) => String(x).trim()).filter(Boolean) : [],
     needsNote: String(b.needsNote || '').trim(),
+    // v2.1.16 (audit A3) — reference to the uploaded written doctor's
+    // order document (POST /me/documents, kind 'doctor_order'). Required
+    // for high-risk packages (catheter / IV needs, or specialist level);
+    // step 3 enforces that the reference actually exists, with the order
+    // date and the ordering doctor's licence number alongside it.
+    doctorOrderDocumentId: String(b.doctorOrderDocumentId || '').trim() || null,
+    doctorOrderDate: String(b.doctorOrderDate || '').trim() || null,
+    doctorOrderDoctorLicense: String(b.doctorOrderDoctorLicense || '').trim() || null,
     startDate: String(b.startDate || '').trim(),
     address: String(b.address || '').trim(),
     distanceKm: b.distanceKm != null ? Number(b.distanceKm) : null,
@@ -3532,7 +3899,12 @@ function publicPackageRequest(r) { return r ? { ...r } : null; }
 // is required, like every booking.
 router.post('/package-requests', requireAuth, requireRole('patient'), (req, res) => {
   if (!termsAccepted(req.body)) return termsError(res);
+  // v2.1.16 (audit A6, step 4) — a package request carries health data
+  // (condition / diagnosis / treatment), so the separate health-data
+  // consent is required and stored on the request.
+  if (!healthDataConsentAccepted(req.body)) return healthDataConsentError(res);
   const f = normalizePackageRequest(req.body, req);
+  f.healthDataConsent = buildHealthDataConsent();
   const pkg = packageTypeOf(f.packageType);
   if (!pkg) return bad(res, 400, 'packageType must be one of: ' + [...Object.keys(cat.MONTHLY_PACKAGES), ...Object.keys(cat.TOURIST_PACKAGES)].join(', '));
   const family = packageFamily(pkg);
@@ -3575,6 +3947,25 @@ router.post('/package-requests', requireAuth, requireRole('patient'), (req, res)
   if (f.treatment.length > 500) return bad(res, 400, 'treatment is too long (max 500 characters).');
   const badNeed = f.needs.filter((n) => !cat.PACKAGE_NEEDS.some((x) => x.code === n));
   if (badNeed.length) return bad(res, 400, 'Unknown care need: ' + badNeed.join(', '));
+  // v2.1.16 (audit A3 + A2/B1, step 3) — high-risk packages (catheter /
+  // IV needs, or specialist level) need an UPLOADED doctor-order document
+  // that actually exists (with order date + ordering doctor's licence)
+  // AND a recorded explicit consent against the package risk text,
+  // BEFORE any quote. Same consent shape as the main booking path
+  // ({ given, at, textVersion, textHash, risksShown }).
+  if (packageNeedsHighRiskGates(f.needs, f.level)) {
+    const orderDoc = validateDoctorOrder(req, res, req.user.phone);
+    if (!orderDoc) return;
+    f.doctorOrderDocumentId = orderDoc.documentId;
+    f.doctorOrderDate = orderDoc.date;
+    f.doctorOrderDoctorLicense = orderDoc.license;
+    if (requireHighRiskConsent(req, res, 'package')) return;
+    f.consent = buildHighRiskConsent('package');
+    f.highRiskPackage = true;
+  } else {
+    f.consent = null;
+    f.highRiskPackage = false;
+  }
   if (f.needsNote.length > 500) return bad(res, 400, 'needsNote is too long (max 500 characters).');
   if (!/^\d{4}-\d{2}-\d{2}$/.test(f.startDate) || Number.isNaN(new Date(f.startDate + 'T00:00:00Z').getTime())) return bad(res, 400, 'startDate must be a valid YYYY-MM-DD date.');
   const startMs = new Date(f.startDate + 'T00:00:00Z').getTime();
@@ -3589,7 +3980,7 @@ router.post('/package-requests', requireAuth, requireRole('patient'), (req, res)
     createdAt: nowIso(), quotedAt: null, decidedAt: null,
   };
   store.data.packageRequests.push(r);
-  store.audit('package.request_created', req.user.phone, { requestId: r.id, packageType: r.packageType, startDate: r.startDate });
+  store.audit('package.request_created', req.user.phone, { requestId: r.id, packageType: r.packageType, startDate: r.startDate, highRiskPackage: !!r.highRiskPackage, doctorOrderDocumentId: r.doctorOrderDocumentId || null });
   store.save();
   res.status(201).json(publicPackageRequest(r));
 });
@@ -3625,6 +4016,16 @@ router.post('/admin/package-requests/:id/quote', requireAdmin, (req, res) => {
   if (!pkg) return bad(res, 400, 'packageType must be a valid package code.');
   if (pkg.shiftHours !== requestedPkg.shiftHours) return bad(res, 400, 'The quoted package must have the same shift length as the requested package (12h or 24h).');
   if (packageFamily(pkg) !== packageFamily(requestedPkg)) return bad(res, 400, 'Cannot switch between local and tourist packages in a quote.');
+  // v2.1.16 (audit A3) — the high-risk gates must hold BEFORE any quote,
+  // judged on the FINAL package (the admin may have raised the level):
+  // catheter / IV needs, or a specialist-level final package, need the
+  // doctor-order document reference + recorded consent on the request.
+  // Step 3 re-checks that the referenced document still exists — a
+  // patient who deleted the order after requesting cannot be quoted.
+  if (packageNeedsHighRiskGates(r.needs, pkg.level)) {
+    if (!r.doctorOrderDocumentId || !findPatientDocument(r.patientPhone, r.doctorOrderDocumentId, 'doctor_order')) return bad(res, 400, 'Cannot quote: this package includes high-risk care (catheter or IV fluids) or specialist-level care, and the request has no doctor-order document on file (doctorOrderDocumentId).');
+    if (!r.consent || r.consent.given !== true || r.consent.textVersion !== cat.HIGH_RISK_CONSENT_VERSION) return bad(res, 400, 'Cannot quote: this package includes high-risk care (catheter or IV fluids) or specialist-level care, and the request has no recorded explicit patient consent.');
+  }
   const currency = r.currency || 'EGP';
   const fx = packageFxRate(currency);
   // Final price in the booking currency. `finalPrice` is the field;
@@ -3682,10 +4083,13 @@ router.post('/admin/package-requests/:id/quote', requireAdmin, (req, res) => {
 });
 
 // Patient accepts the quote: a package booking is created and the full
-// month is paid upfront into escrow. Cash = the provider collects the
-// month's cash at the first visit (cashCollectedByProvider set now, so
-// weekly day releases make the app share owed by the provider).
-// InstaPay + receipt photo = held until the admin approves the receipt.
+// month is paid upfront (cash at the first visit, or InstaPay to the
+// announced payment number). Cash = the provider collects the month's
+// cash at the first visit (cashCollectedByProvider set now, so weekly
+// day releases make the app share owed by the provider).
+// InstaPay + receipt photo = recorded as paid once the admin approves
+// the receipt; the admin pays the provider's share manually after
+// completion.
 router.post('/package-requests/:id/accept', requireAuth, requireRole('patient'), (req, res) => {
   if (rejectReservedId(req, res)) return;
   const r = (store.data.packageRequests || []).find((x) => x.id === req.params.id);
@@ -3726,10 +4130,19 @@ router.post('/package-requests/:id/accept', requireAuth, requireRole('patient'),
   const endDate = new Date(new Date(startDate + 'T00:00:00Z').getTime() + (cat.PACKAGE_DAYS + cat.PACKAGE_OFF_DAYS - 1) * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
   const b = {
     id: newId('bk'), kind: 'package', city: (r.city || cat.DEFAULT_CITY), serviceCode: pkg.code, serviceName: pkg.name_en,
-    category: pkg.category, riskLevel: 'standard',
+    category: pkg.category, riskLevel: packageNeedsHighRiskGates(r.needs, pkg.level) ? 'high' : 'standard',
     patientPhone: req.user.phone, patientName: r.patientName,
     providerId: r.quote.providerId, substituteProviderId: r.quote.substituteProviderId || null,
     packageRequestId: r.id, packageType: pkg.code, level: pkg.level,
+    // v2.1.16 (audit A3) — the doctor-order document reference, the
+    // recorded consent and the high-risk flag travel with the package
+    // booking: every logged day of a high-risk package needs the safety
+    // checklist (see POST /bookings/:id/package-day).
+    doctorOrderDocumentId: r.doctorOrderDocumentId || null,
+    doctorOrderDate: r.doctorOrderDate || null,
+    doctorOrderDoctorLicense: r.doctorOrderDoctorLicense || null,
+    consent: r.consent || null,
+    highRiskPackage: packageNeedsHighRiskGates(r.needs, pkg.level),
     currency, fxRate: currency === 'EGP' ? null : fx,
     amountForeign: currency === 'EGP' ? null : total,
     amountEgp: totalEgp, amountPayableEgp: totalEgp,
@@ -3747,7 +4160,7 @@ router.post('/package-requests/:id/accept', requireAuth, requireRole('patient'),
     // recorded cash terms (the patient chose cash-with-receipt at the
     // first visit); an online package without a receipt never reaches
     // here (rejected above) and stays 'held' until admin approval.
-    cashTerms: paymentMethod === 'cash_receipt' ? { method: 'cash_receipt', recordedAt: nowIso(), note: 'Cash with receipt, collected by the provider at the first visit; the full month is held in escrow until then.' } : null,
+    cashTerms: paymentMethod === 'cash_receipt' ? { method: 'cash_receipt', recordedAt: nowIso(), note: 'Cash with receipt, collected by the provider at the first visit; the ledger records the month as payable in weekly releases — no money is held by the app.' } : null,
     receiptStatus: receiptStatusOf({ paymentMethod, receipt: parsed.receipt || null }),
     createdAt: nowIso(),
     vitals: null, review: null, providerReview: null, complaint: false,
@@ -3859,8 +4272,25 @@ router.post('/bookings/:id/package-day', requireAuth, requireRole('provider'), (
     }
     if (given.length) vitals = { ...parsedVitals, at: nowIso(), notes: String(v.notes || '').slice(0, 500) };
   }
+  // v2.1.16 (audit A3 + A2/B2, step 3) — a high-risk package day needs
+  // the SAME safety checklist the main booking completion requires (all
+  // four items), stored VERBATIM as submitted (never rewritten all-true),
+  // AND the provider must confirm against the booking's stored
+  // doctor-order document (doctorOrderDocumentId must match it).
+  let daySafetyChecklist = null;
+  if (b.highRiskPackage === true) {
+    const sc = req.body?.safetyChecklist || {};
+    const missing = cat.HIGH_RISK_CHECKLIST.filter((k) => sc[k] !== true);
+    if (missing.length) {
+      return bad(res, 409, `High-risk package day: complete the safety checklist before logging the day (missing: ${missing.join(', ')}).`, { required: cat.HIGH_RISK_CHECKLIST, missing });
+    }
+    if (!b.doctorOrderDocumentId || req.body?.doctorOrderDocumentId !== b.doctorOrderDocumentId || !findPatientDocument(b.patientPhone, b.doctorOrderDocumentId, 'doctor_order')) {
+      return bad(res, 409, 'High-risk package day: confirm against the stored doctor-order document (send doctorOrderDocumentId matching the booking).');
+    }
+    daySafetyChecklist = { orderSeen: sc.orderSeen === true, sterileTechnique: sc.sterileTechnique === true, identityConfirmed: sc.identityConfirmed === true, complicationCheck: sc.complicationCheck === true, at: nowIso() };
+  }
   const entry = { date, type, providerId: req.user.providerId, rateEgp, rate, currency: b.currency || 'EGP', loggedAt: nowIso(), released: false, releasedAt: null, weekKey: null,
-    vitals, patientConfirmed: false, patientConfirmedAt: null, confirmedBy: null };
+    vitals, patientConfirmed: false, patientConfirmedAt: null, confirmedBy: null, safetyChecklist: daySafetyChecklist };
   b.daysLog.push(entry);
   if (type === 'regular') b.daysCompleted = (b.daysCompleted || 0) + 1;
   else b.extraDaysCompleted = (b.extraDaysCompleted || 0) + 1;
@@ -3985,6 +4415,92 @@ function validEgyptianNationalId(id) {
   const gov = Number(id.slice(7, 9));
   return (gov >= 1 && gov <= 27) || gov === 88;
 }
+// v2.1.16 (audit A10, step 6) — licence NUMBER format check.
+// This is a FORMAT check only, NOT a registry verification: no
+// Nursing Syndicate / Ministry of Health / Medical Syndicate lookup
+// exists in this codebase, and no published licence-number pattern
+// for Egyptian nursing / medical / physiotherapy licences was found
+// (web search 10 Dec 2026: the Ministry/Syndicate registers
+// practitioners but publishes no number format to validate against).
+// So the number itself is only checked for shape, and the REAL check
+// is the uploaded licence DOCUMENT, read and verified by an admin
+// before activation (licenceDocumentVerified below + POST
+// /admin/providers/:id/documents/:docId/verify). Rules (interim,
+// conservative — a real format per profession replaces them once the
+// regulator's pattern is confirmed):
+//   - at least 6 characters, letters/digits plus '-' or '/' only;
+//   - not a single repeated character (e.g. '111111', 'AAAAAA');
+//   - no digit run of 6+ that is strictly sequential ascending or
+//     descending (e.g. '123456', '987654'). Shorter runs are allowed:
+//     real test fixtures such as 'LIC-98765' (5-digit run) pass.
+function validLicenceNoFormat(licenseNo) {
+  const v = String(licenseNo || '').trim();
+  if (v.length < 6) return false;
+  if (!/^[A-Za-z0-9][A-Za-z0-9/-]*$/.test(v)) return false;
+  const core = v.replace(/[-/]/g, '');
+  if (core.length < 2) return false;
+  if ([...core].every((ch) => ch === core[0])) return false;
+  for (const run of (v.match(/\d+/g) || [])) {
+    if (run.length < 6) continue;
+    let asc = true, desc = true;
+    for (let i = 1; i < run.length; i++) {
+      const d = Number(run[i]) - Number(run[i - 1]);
+      if (d !== 1) asc = false;
+      if (d !== -1) desc = false;
+    }
+    if (asc || desc) return false;
+  }
+  return true;
+}
+// v2.1.16 (audit A10/B13, step 6) — is the provider's licence document
+// ADMIN-VERIFIED? True only when the provider record carries the
+// verification stamp AND the stamped document is still on the record,
+// kind 'licence', and still marked verified. The stamp is written by
+// POST /admin/providers/:id/documents/:docId/verify after the admin
+// reads the uploaded file; un-verifying the document clears it.
+function licenceDocumentVerified(p) {
+  if (!p || p.licenseDocumentVerified !== true || !p.licenseDocumentId) return false;
+  return (p.documents || []).some((d) => d.id === p.licenseDocumentId && d.kind === 'licence' && d.verified === true);
+}
+function identityDocumentVerified(p) {
+  if (!p || p.identityVerified !== true || !p.identityDocumentId) return false;
+  return (p.documents || []).some((d) => d.id === p.identityDocumentId && d.kind === 'id' && d.verified === true);
+}
+// v2.1.16 (audit B13, step 6) — shared second-approval application of
+// a pending doctor/physio role change. Caller must have checked the
+// pending record exists, the approver differs from the requester, the
+// licence document is still verified for the target profession, and
+// (for doctors) a listed specialty is on the record or supplied.
+// Applies the role, clears the pending record, recomputes points and
+// audit-logs the PRIOR role (from/to/requestedBy/approvedBy).
+function applyPendingRoleChange(p, approvedBy, specialty) {
+  const pending = p.pendingRoleChange || {};
+  const from = p.role;
+  const to = pending.to;
+  p.role = to;
+  p.providerType = to;
+  if (to === 'doctor' && specialty) {
+    p.specialty = specialty;
+    p.cv = { ...(p.cv || {}), specialty };
+  }
+  p.pendingRoleChange = null;
+  recomputeProviderPoints(p);
+  refreshCvEvaluation(p);
+  store.audit('admin.role_changed', 'admin', { providerId: p.id, from, to, requestedBy: pending.requestedBy || null, approvedBy });
+  store.save();
+  return { from, to };
+}
+// The admin identity the role-change flow records. The app has ONE
+// shared admin session (a single ADMIN_PIN → one admin JWT; see
+// auth.js requireAdmin), so there are no separate admin accounts to
+// tell apart by credential. The two-step control therefore
+// distinguishes the two admins by the DECLARED admin name each one
+// types (requestedBy / approvedBy), recorded in the audit log — a
+// procedural four-eyes check, not a cryptographic separation.
+function adminLabel(req) {
+  const v = String(req.body?.adminName || req.body?.requestedBy || req.body?.approvedBy || '').trim().slice(0, 120);
+  return v || 'admin';
+}
 // Uniqueness across providers. Hashes are salted, so comparison goes
 // through matchesSaltedHash (legacy plain-sha256 hashes are handled by
 // the same helper). `exceptId` excludes the provider's own record, so a
@@ -4045,7 +4561,13 @@ function handleProviderRegister(req, res, forcedType) {
   const nationalId = String(b.nationalId || '');
   const licenseNo = String(b.licenseNo || '');
   if (!validEgyptianNationalId(nationalId)) return bad(res, 400, 'nationalId must be a valid Egyptian national ID (14 digits: first digit 2 or 3, valid birthdate, governorate code 01–27 or 88).');
-  if (!licenseNo || licenseNo.length < 4) return bad(res, 400, 'licenseNo required.');
+  // v2.1.16 (audit A10, step 6): the licence number is FORMAT-checked
+  // only (>= 6 chars, letters/digits + '-'/'/', no repeated character
+  // or long sequential digit run — see validLicenceNoFormat). This is
+  // NOT a registry verification: no syndicate/ministry lookup exists.
+  // The real check is the uploaded licence document, admin-verified
+  // before activation (licenceDocumentVerified).
+  if (!validLicenceNoFormat(licenseNo)) return bad(res, 400, 'licenseNo must be at least 6 characters (letters/digits, - or / only), not a repeated character or sequential digits. The licence document itself is verified by an admin before activation.');
   // v2.1.14 — ATS hard gates (owner-approved 29 Nov 2026): the
   // application is AUTO-REJECTED when any gate fails — qualification,
   // licence, valid national ID, >=1 certificate. The 400 names the
@@ -4056,30 +4578,60 @@ function handleProviderRegister(req, res, forcedType) {
   // v2.1.15 — doctor-join only: the doctor's specialty (GP / cardiology /
   // ...) is optional, stored on the CV so the admin sees it at review.
   // The general path sends none, so this stays null there.
+  // v2.1.16 (audit A10, step 6): SUPERSEDES the above — the specialty
+  // is now MANDATORY for doctors and must be one of
+  // catalog.DOCTOR_SPECIALTIES (a real specialty name, not free text).
+  // The admin confirms it again at verification time; a doctor record
+  // without a listed specialty can never be activated.
   const specialty = String(b.specialty || '').trim().slice(0, 120);
+  if (providerType === 'doctor' && !cat.DOCTOR_SPECIALTIES.includes(specialty)) {
+    return bad(res, 400, `specialty is required for doctors and must be one of: ${cat.DOCTOR_SPECIALTIES.join(', ')}.`);
+  }
   const gateFailed = [];
   if (!qualification || qualification.length < 2) gateFailed.push({ gate: 'qualification', message: 'Nursing qualification is required.' });
-  const certCount = Array.isArray(b.certificates) ? b.certificates.filter((c) => (typeof c === 'string' ? c.trim() : (c && c.name ? String(c.name).trim() : ''))).length : 0;
+  // v2.1.16 (ATS certificate-upload fix) — a certificate counts ONLY
+  // as a genuinely UPLOADED document: the client uploads each file
+  // on selection (POST /api/me/documents, kind 'certificate', patient
+  // token) and submits the returned document ids here. A metadata
+  // filename with no uploaded file behind it NEVER passes — that was
+  // the v2.1.15 bug (names shown as "previously selected" while the
+  // file input was empty at submit). Re-registration also counts the
+  // existing record's own uploaded certificate documents.
+  const certDocIds = Array.isArray(req.body?.certificateDocumentIds) ? req.body.certificateDocumentIds.map((x) => String(x)).filter(Boolean) : [];
+  const userDocs = (userRec && Array.isArray(userRec.documents)) ? userRec.documents : [];
+  const matchedCertDocs = certDocIds.map((id) => userDocs.find((d) => d.id === id && d.kind === 'certificate')).filter(Boolean);
+  const existingCertDocs = reregistering ? ((existing.documents || []).filter((d) => d.kind === 'certificate')) : [];
+  const certCount = matchedCertDocs.length + existingCertDocs.length;
   if (certCount < 1) gateFailed.push({ gate: 'certificate', message: 'At least one certificate is required.' });
   if (gateFailed.length) return res.status(400).json({ error: 'ats_gate_failed', message: 'This application does not pass the automatic ATS screening: ' + gateFailed.map((g) => g.message).join(' '), failedGates: gateFailed });
   // v2.1.13 (H17): a national ID / licence may belong to ONE provider.
   if (duplicateNationalId(nationalId, reregistering ? existing.id : null)) return res.status(409).json({ error: 'conflict', message: 'This national ID is already registered to another provider.' });
   if (duplicateLicense(licenseNo, reregistering ? existing.id : null)) return res.status(409).json({ error: 'conflict', message: 'This licence number is already registered to another provider.' });
-  // Certificates / courses are metadata at registration ({name,
-  // verified:false} until admin verifies them). The REAL files are
-  // uploaded after registration via POST /api/me/documents (v2.1.2)
-  // and feed the algorithmic CV evaluation. v2.1.14: an optional
-  // expiresAt per entry (ISO date) — an expired credential stops
-  // counting toward points until renewed (see points.js freshness).
+  // v2.1.16 (ATS certificate-upload fix) — certificates are built
+  // ONLY from genuinely uploaded documents (matchedCertDocs, moved
+  // onto the provider record below) — never from the body's metadata
+  // names. On re-registration the existing entries are kept as-is
+  // (including any admin verification) and only newly uploaded
+  // documents are added. The REAL files feed the algorithmic CV
+  // evaluation (refreshCvEvaluation at the end of this handler).
+  // Courses stay metadata at registration ({name, verified:false}
+  // until admin verifies them). v2.1.14: an optional expiresAt per
+  // entry (ISO date) — an expired credential stops counting toward
+  // points until renewed (see points.js freshness).
   const certEntry = (c) => {
     if (typeof c === 'string') return { name: String(c).slice(0, 200), verified: false };
     const e = { name: String(c.name || '').slice(0, 200), verified: false };
     if (c.expiresAt && Number.isFinite(new Date(c.expiresAt).getTime())) e.expiresAt = new Date(c.expiresAt).toISOString();
     return e;
   };
-  const certificates = Array.isArray(b.certificates)
-    ? b.certificates.map(certEntry).filter((c) => c.name).slice(0, 20)
+  const baseCerts = reregistering
+    ? (existing.certificates || []).map((c) => (typeof c === 'string' ? { name: String(c).slice(0, 200), verified: false } : { ...c, name: String(c.name || '').slice(0, 200) })).filter((c) => c.name)
     : [];
+  const newCertNames = matchedCertDocs.map((d) => String(d.name || '').slice(0, 200)).filter(Boolean);
+  const certificates = [
+    ...baseCerts,
+    ...newCertNames.filter((n) => !baseCerts.some((c) => c.name === n)).map((n) => ({ name: n, verified: false })),
+  ].slice(0, 20);
   const courses = Array.isArray(b.courses)
     ? b.courses.map(certEntry).filter((c) => c.name).slice(0, 20)
     : [];
@@ -4108,9 +4660,16 @@ function handleProviderRegister(req, res, forcedType) {
       licenseHash: saltedSha256(licenseNo), licenseLast4: licenseNo.slice(-4),
       certificates, courses, languageCertificates, extraLanguages, claimedLanguages,
       qualification, cv: { ...(existing.cv || {}), qualification, specialty: specialty || (existing.cv && existing.cv.specialty) || null },
+      specialty: specialty || existing.specialty || (existing.cv && existing.cv.specialty) || null,
       termsAcceptedVersion: config.termsVersion, termsAcceptedAt: nowIso(),
       lastReevaluatedAt: nowIso(), // v2.1.14: new application restarts the 6-month clock
     });
+    // v2.1.16 (ATS certificate-upload fix) — newly uploaded certificate
+    // documents move from the user record onto the provider record.
+    if (matchedCertDocs.length) {
+      existing.documents = [...(existing.documents || []).filter((d) => !matchedCertDocs.some((m) => m.id === d.id)), ...matchedCertDocs];
+      if (userRec) userRec.documents = (userRec.documents || []).filter((d) => !matchedCertDocs.some((m) => m.id === d.id));
+    }
     recordTermsAcceptance(req.user.phone);
     recomputeProviderPoints(existing);
     existing.atsGates = atsGateCheck(existing);
@@ -4147,6 +4706,17 @@ function handleProviderRegister(req, res, forcedType) {
     // at registration; the rest of the CV is filled in the provider's
     // CV form (POST /api/providers/me/cv) and feeds completeness.
     qualification, cv: { qualification, specialty: specialty || null, experienceYears: null, workplace: null, summary: null, languages: claimedLanguages.slice() },
+    // v2.1.16 (audit A10, step 6): doctor specialty on the record
+    // itself (publicProvider reads it); null for non-doctors.
+    specialty: specialty || null,
+    // v2.1.16 (audit A10/B15, step 6): licence / identity document
+    // verification state. All start unverified; only the admin
+    // document-verify endpoint sets them, after reading the file.
+    // licenseVerifiedBy is always 'admin-document-review' — a human
+    // admin reading the document, NOT a registry lookup.
+    identityVerified: false, identityVerifiedBy: null, identityVerifiedAt: null, identityDocumentId: null,
+    licenseDocumentVerified: false, licenseVerifiedBy: null, licenseVerifiedAt: null, licenseDocumentId: null, licenseVerifiedProfession: null,
+    pendingRoleChange: null,
     atsGates: null,
     // v2.1.14 — the 6-month periodic re-evaluation clock starts at
     // registration (the provider IS evaluated here: points are computed
@@ -4156,9 +4726,15 @@ function handleProviderRegister(req, res, forcedType) {
     // launch-face nurse). Pre-v2.1.14 records keep null and get their
     // one-time catch-up evaluation on the first sweep.
     lastReevaluatedAt: nowIso(),
-    languageBadges: {}, languageTests: {}, documents: [], cvEvaluation: null,
+    languageBadges: {}, languageTests: {}, documents: matchedCertDocs, cvEvaluation: null,
     verifiedCertificates: 0, // +5 points each (max 20) — set by admin certificate review
     interviewStatus: 'not_started', interviewScore: null, interviewPoints: 0,
+    // v2.1.16 (audit B15, step 6): the interview is UNPROCTORED — an
+    // in-app multiple-choice test with no identity check or proctor.
+    // Always false; recorded with the interview result (submit) and
+    // surfaced in the admin view so it is never mistaken for a
+    // proctored exam.
+    interviewProctored: false,
     interviewEnglishCorrect: null, interviewEnglishTotal: null,
     ratingAvg: null, completedVisits: 0, casesByWeek: {},
     joinedAt: nowIso(), createdAt: nowIso(),
@@ -4167,6 +4743,10 @@ function handleProviderRegister(req, res, forcedType) {
   };
   store.data.providers[id] = p;
   store.data.providersByPhone[req.user.phone] = id;
+  // v2.1.16 (ATS certificate-upload fix) — the uploaded certificate
+  // documents now live on the provider record; drop them from the
+  // user record so they are not counted twice.
+  if (matchedCertDocs.length && userRec) userRec.documents = (userRec.documents || []).filter((d) => !matchedCertDocs.some((m) => m.id === d.id));
   recordTermsAcceptance(req.user.phone);
   recomputeProviderPoints(p);
   p.atsGates = atsGateCheck(p);
@@ -4268,10 +4848,14 @@ router.get('/providers/radar', requireAuth, requireRole('provider'), (req, res) 
       // accept time too). Nurses and doctors see everything.
       && !(p.providerType === 'assistant' && cat.isHighRiskService(b.serviceCode))
       // v2.1.13 (nurse-only): cannula + IV fluids are nurse-only —
-      // assistants never see them on the radar either.
+      // assistants never see them on the radar either. v2.1.16
+      // (audit B4/A12): cannula-only and tourist IV fluids too.
       && !(p.providerType === 'assistant' && cat.isNurseOnlyService(b.serviceCode))
       // v2.1.1 — physio-category services ONLY to providerType 'physio'.
       && !(b.category === 'physio' && p.providerType !== 'physio')
+      // v2.1.16 (audit A1/A12) — doctor-only services (GP / specialist /
+      // video / tourist doctor) are hidden from everyone but doctors.
+      && !(cat.isDoctorOnlyService(b.serviceCode) && p.providerType !== 'doctor')
       // v2.1.2 — tourist bookings ONLY to providers who passed the
       // in-app test for THAT booking's language (interview passed +
       // test passed) and are not English-blocked. A certificate alone
@@ -4334,6 +4918,11 @@ router.post('/bookings/:id/accept', requireAuth, requireRole('provider'), (req, 
   if (b.category === 'physio' && p.providerType !== 'physio') {
     return res.status(403).json({ error: 'forbidden', message: 'Physiotherapy services can only be accepted by a physiotherapy specialist.' });
   }
+  // v2.1.16 (audit A1/A12) — doctor-only services: only a doctor may
+  // accept a GP / specialist / video / tourist-doctor booking.
+  if (cat.isDoctorOnlyService(b.serviceCode) && p.providerType !== 'doctor') {
+    return res.status(403).json({ error: 'forbidden', message: 'Doctor services can only be accepted by a doctor.' });
+  }
   // v2.1.14 (item 11) — a provider accepts only bookings in their own
   // city (the radar hides other cities; this is the server-side gate).
   if ((b.city || 'el-quseir') !== (p.city || 'el-quseir')) {
@@ -4344,10 +4933,11 @@ router.post('/bookings/:id/accept', requireAuth, requireRole('provider'), (req, 
   if (blocked) return res.status(403).json({ error: 'forbidden', message: blocked });
   // v2.1.13 (nurse-only): cannula + IV fluids are for nurses (or
   // doctors) only — assistants cannot accept them, enforced here and
-  // hidden from them on the radar.
+  // hidden from them on the radar. v2.1.16 (audit B4/A12): cannula-only
+  // and tourist IV fluids are nurse-only too (see NURSE_ONLY_SERVICES).
   if (cat.isNurseOnlyService(b.serviceCode)) {
     if (p.role !== 'nurse' && p.role !== 'doctor') {
-      return res.status(403).json({ error: 'forbidden', message: 'Cannula + IV fluids can only be accepted by a verified nurse (or doctor). Nursing assistants cannot take this booking.' });
+      return res.status(403).json({ error: 'forbidden', message: 'This service can only be accepted by a verified nurse (or doctor). Nursing assistants cannot take this booking.' });
     }
   }
   // v2.1.0 — high-risk tier (owner refinement 26 Nov 2026): only VERIFIED
@@ -4411,8 +5001,8 @@ router.post('/bookings/:id/accept', requireAuth, requireRole('provider'), (req, 
 
 // v2.1.0 — provider marks themselves en route (after acceptance, before
 // the visit). The patient gets a critical notification (in-app + push,
-// SMS fallback when push cannot reach them). Does not change escrow,
-// status, or any window — it only stamps enRouteAt.
+// SMS fallback when push cannot reach them). Does not change the
+// settlement ledger, status, or any window — it only stamps enRouteAt.
 router.post('/bookings/:id/en-route', requireAuth, requireRole('provider'), (req, res) => {
   const b = loadBooking(req, res);
   if (!b) return;
@@ -4490,15 +5080,45 @@ router.post('/bookings/:id/complete-provider', requireAuth, requireRole('provide
     if (req.body?.doctorOrderSeen === true) b.doctorOrderSeenByProvider = true;
     else return bad(res, 409, 'Suture removal: confirm you have seen the written doctor order before completing the visit (send doctorOrderSeen=true).');
   }
-  // v2.1.0 — high-risk tier: the in-app safety checklist must be
-  // completed before finishing the visit. All four items are required.
+  // v2.1.16 (audit A2 + B2, step 3) — high-risk tier: the in-app safety
+  // checklist must be completed before finishing the visit. All four
+  // items are required, and the submitted checklist is stored VERBATIM
+  // (never rewritten all-true): an incomplete checklist is stored
+  // as-submitted AND the completion is rejected, so the record shows
+  // what the provider actually attested. The provider must also confirm
+  // against the STORED doctor-order document — the booking must
+  // reference a document that still exists, and the completion must name
+  // that same document (a bare doctorOrderSeen boolean with no document
+  // on file is rejected). Wound-related visits additionally need a wound
+  // photo uploaded by the provider (kind 'wound_photo') before completion.
   if (cat.isHighRiskService(b.serviceCode)) {
     const sc = req.body?.safetyChecklist || {};
+    b.safetyChecklist = { orderSeen: sc.orderSeen === true, sterileTechnique: sc.sterileTechnique === true, identityConfirmed: sc.identityConfirmed === true, complicationCheck: sc.complicationCheck === true, at: nowIso() };
     const missing = cat.HIGH_RISK_CHECKLIST.filter((k) => sc[k] !== true);
     if (missing.length) {
+      store.save();
       return bad(res, 409, `High-risk service: complete the safety checklist before finishing the visit (missing: ${missing.join(', ')}).`, { required: cat.HIGH_RISK_CHECKLIST, missing });
     }
-    b.safetyChecklist = { orderSeen: true, sterileTechnique: true, identityConfirmed: true, complicationCheck: true, at: nowIso() };
+    const storedDocId = b.doctorOrderDocumentId || null;
+    if (!storedDocId || !findPatientDocument(b.patientPhone, storedDocId, 'doctor_order')) {
+      store.save();
+      return bad(res, 409, 'High-risk service: the doctor-order document for this booking is no longer on file — completion is blocked until a valid order document is on the booking.');
+    }
+    if (req.body?.doctorOrderSeen !== true || req.body?.doctorOrderDocumentId !== storedDocId) {
+      store.save();
+      return bad(res, 409, 'High-risk service: confirm you have seen the uploaded doctor-order document before completing the visit (send doctorOrderSeen=true with doctorOrderDocumentId matching the booking).');
+    }
+    b.doctorOrderSeenByProvider = true;
+  }
+  if (needsWoundPhotoAtCompletion(b)) {
+    const photoId = String(req.body?.woundPhotoDocumentId || '').trim();
+    const photo = photoId ? findProviderDocument(req.user.providerId, photoId, 'wound_photo') : null;
+    if (!photo) {
+      store.save();
+      return bad(res, 409, 'A wound photo is required before completing this visit (upload a wound photo, kind wound_photo, and send woundPhotoDocumentId).');
+    }
+    b.woundPhotoDocumentId = photo.id;
+    b.woundPhotoAt = nowIso();
   }
   // v2.1.1 (web contract): the completion response carries the
   // provider's points — earned = change in total points caused by THIS
@@ -4522,6 +5142,31 @@ router.post('/bookings/:id/complete-provider', requireAuth, requireRole('provide
   store.save();
   res.json({ ...pubBooking(req, b, { includePaymentNumber: true }), points: { earned: pointsEarned, total: pointsAfter, tier: tierAfter } });
 });
+
+// v2.1.16 (audit A14, step 7) — a permanent ban no longer FORFEITS
+// pending settlement (terms §10). Pending earnings are HELD instead:
+// direction 'held_pending_objection', amount kept, for the 7-day
+// objection window from the ban (permanentBanAt). The provider may
+// object from inside the app within those 7 days; after the window —
+// or once an objection is decided — the admin resolves the hold with
+// POST /admin/providers/:id/ban-hold-decision: 'release' (the held
+// amount becomes payable again) or 'deduct' (confirmed deduction — the
+// line becomes 'deducted' with amount 0). Until the admin decides, the
+// amount stays held. Returns null when the provider is not banned.
+// heldUntil is null for bans recorded before permanentBanAt existed —
+// those hold with no expiry date until the admin decides.
+const BAN_HOLD_MS = 7 * 24 * 60 * 60 * 1000;
+function banHoldFor(p, nowMs) {
+  if (!p || !p.permanentBan) return null;
+  const banMs = p.permanentBanAt ? new Date(p.permanentBanAt).getTime() : NaN;
+  const heldUntilMs = Number.isFinite(banMs) ? banMs + BAN_HOLD_MS : null;
+  return {
+    heldUntil: heldUntilMs != null ? new Date(heldUntilMs).toISOString() : null,
+    holdExpired: heldUntilMs != null ? nowMs > heldUntilMs : false,
+    decision: p.banHoldDecision || null,
+    decidedAt: p.banHoldDecidedAt || null,
+  };
+}
 
 router.get('/providers/wallet', requireAuth, requireRole('provider'), (req, res) => {
   const p = store.data.providers[req.user.providerId];
@@ -4551,13 +5196,22 @@ router.get('/providers/wallet', requireAuth, requireRole('provider'), (req, res)
         amountEgp = isCashBooking(b) ? (rel.appShareEgp || 0) : (rel.providerShareEgp || 0);
       } else if (isCashBooking(b)) { direction = 'provider_owes_app'; amountEgp = rel.appShareEgp || 0; }
       else { direction = 'app_owes_provider'; amountEgp = rel.providerShareEgp || 0; }
-      if (p.permanentBan && ['app_owes_provider', 'complaint_hold'].includes(direction)) { direction = 'forfeited'; amountEgp = 0; }
+      // v2.1.16 (audit A14, step 7) — a permanent ban HELD pending
+      // settlement (terms §10): the amount stays held for the 7-day
+      // objection window, then the admin decides release or deduction.
+      // Money the provider already owes the app is NOT held.
+      const banHold = ['app_owes_provider', 'complaint_hold'].includes(direction) ? banHoldFor(p, nowMs) : null;
+      if (banHold) {
+        if (banHold.decision === 'deduct') { direction = 'deducted'; amountEgp = 0; }
+        else if (banHold.decision !== 'release') { direction = 'held_pending_objection'; }
+      }
       ledger.push({
         bookingId: b.id, service: b.serviceName, status: b.status, kind: 'package-day',
         days: rel.days, weekKey: rel.weekKey, finalRelease: !!rel.final,
         totalEgp: b.amountEgp, appShareEgp: rel.appShareEgp, providerShareEgp: rel.providerShareEgp,
         commissionPct: b.commissionPct, cashCollectedByProvider: b.cashCollectedByProvider,
         direction, amountEgp, releasedAt: rel.releasedAt || null,
+        heldUntil: banHold ? banHold.heldUntil : null, holdExpired: banHold ? banHold.holdExpired : false, holdDecision: banHold ? banHold.decision : null,
         complaintStatus: b.complaintStatus || null, complaintDeadline: b.complaintDeadline || null,
         settleableAt: rel.final ? (b.settleableAt || b.complaintDeadline || null) : null, refundEgp: b.refundEgp || null,
       });
@@ -4567,13 +5221,20 @@ router.get('/providers/wallet', requireAuth, requireRole('provider'), (req, res)
       const remaining = Math.max(0, (b.estimatedProviderShareEgp || 0) - releasedProv);
       let direction = b.circumventionHold ? 'complaint_hold' : 'pending';
       let amountEgp = remaining;
-      if (p.permanentBan && ['pending', 'complaint_hold'].includes(direction)) { direction = 'forfeited'; amountEgp = 0; }
+      // v2.1.16 (audit A14, step 7) — permanent ban HELD, never forfeited
+      // (terms §10): see the package-day branch above.
+      const banHold = ['pending', 'complaint_hold'].includes(direction) ? banHoldFor(p, nowMs) : null;
+      if (banHold) {
+        if (banHold.decision === 'deduct') { direction = 'deducted'; amountEgp = 0; }
+        else if (banHold.decision !== 'release') { direction = 'held_pending_objection'; }
+      }
       ledger.push({
         bookingId: b.id, service: b.serviceName, status: b.status, kind: 'package-remaining',
         totalEgp: b.amountEgp, appShareEgp: b.appShareEgp, providerShareEgp: b.providerShareEgp,
         estimatedProviderShareEgp: b.estimatedProviderShareEgp ?? null,
         commissionPct: b.commissionPct, cashCollectedByProvider: b.cashCollectedByProvider,
         direction, amountEgp, releasedAt: b.releasedAt || null,
+        heldUntil: banHold ? banHold.heldUntil : null, holdExpired: banHold ? banHold.holdExpired : false, holdDecision: banHold ? banHold.decision : null,
         complaintStatus: b.complaintStatus || null, complaintDeadline: b.complaintDeadline || null,
         settleableAt: b.settleableAt || b.complaintDeadline || null, refundEgp: b.refundEgp || null,
       });
@@ -4597,7 +5258,7 @@ router.get('/providers/wallet', requireAuth, requireRole('provider'), (req, res)
       const windowOpen = b.complaintDeadline && nowMs < new Date(b.complaintDeadline).getTime() && b.complaintStatus !== 'rejected';
       if (holdOpen || windowOpen) {
         // Provisionally released, but held for the complaint window.
-        // Cash: the held amount is the settlement NET (what will move
+        // Cash: the recorded amount is the settlement NET (what will move
         // either way once the window closes).
         direction = 'complaint_hold';
         amountEgp = isCashBooking(b) ? Math.abs(cashNetEgp(b)) : (b.providerShareEgp || 0);
@@ -4613,10 +5274,15 @@ router.get('/providers/wallet', requireAuth, requireRole('provider'), (req, res)
       direction = b.circumventionHold ? 'complaint_hold' : 'pending';
       amountEgp = b.estimatedProviderShareEgp ?? b.providerShareEgp ?? 0;
     }
-    if (p.permanentBan && ['app_owes_provider', 'complaint_hold', 'pending'].includes(direction)) {
-      // v2.0.8 — a permanent ban forfeits pending settlement. Money the
-      // provider already owes the app (cash collected) is NOT forgiven.
-      direction = 'forfeited'; amountEgp = 0;
+    // v2.1.16 (audit A14, step 7) — a permanent ban HELD pending
+    // settlement (terms §10): the amount stays held for the 7-day
+    // objection window, then the admin decides release or deduction.
+    // Money the provider already owes the app (cash collected) is NOT
+    // forgiven — only payable amounts are held.
+    const banHold = ['app_owes_provider', 'complaint_hold', 'pending'].includes(direction) ? banHoldFor(p, nowMs) : null;
+    if (banHold) {
+      if (banHold.decision === 'deduct') { direction = 'deducted'; amountEgp = 0; }
+      else if (banHold.decision !== 'release') { direction = 'held_pending_objection'; }
     }
     return {
       bookingId: b.id, service: b.serviceName, status: b.status,
@@ -4625,6 +5291,7 @@ router.get('/providers/wallet', requireAuth, requireRole('provider'), (req, res)
       languageBonusEgp: b.languageBonusEgp || 0,
       commissionPct: b.commissionPct, cashCollectedByProvider: b.cashCollectedByProvider,
       direction, amountEgp, releasedAt: b.releasedAt || null,
+      heldUntil: banHold ? banHold.heldUntil : null, holdExpired: banHold ? banHold.holdExpired : false, holdDecision: banHold ? banHold.decision : null,
       complaintStatus: b.complaintStatus || null, complaintDeadline: b.complaintDeadline || null,
       settleableAt: b.settleableAt || b.complaintDeadline || null, refundEgp: b.refundEgp || null,
     };
@@ -4634,7 +5301,8 @@ router.get('/providers/wallet', requireAuth, requireRole('provider'), (req, res)
     providerOwesAppEgp: ledger.filter((l) => l.direction === 'provider_owes_app').reduce((s, l) => s + l.amountEgp, 0),
     pendingEgp: ledger.filter((l) => l.direction === 'pending').reduce((s, l) => s + l.amountEgp, 0),
     complaintHoldEgp: ledger.filter((l) => l.direction === 'complaint_hold').reduce((s, l) => s + l.amountEgp, 0),
-    forfeitedEgp: ledger.filter((l) => l.direction === 'forfeited').reduce((s, l) => s + (l.providerShareEgp || 0), 0),
+    heldPendingObjectionEgp: ledger.filter((l) => l.direction === 'held_pending_objection').reduce((s, l) => s + l.amountEgp, 0),
+    deductedEgp: ledger.filter((l) => l.direction === 'deducted').reduce((s, l) => s + (l.providerShareEgp || 0), 0),
   };
   // v2.0.9 — monthly volume bonus: paid with the Thursday settlement, so
   // it is added to what the app owes the provider for this month.
@@ -4646,8 +5314,16 @@ router.get('/providers/wallet', requireAuth, requireRole('provider'), (req, res)
   // the next target; `volumeBonusPaidEgp` shows what was already paid.
   const volumeBonus = volumeBonusFor(p.id, monthKey());
   const vbDue = volumeBonusDue(p, monthKey());
-  // A permanent ban forfeits pending settlement — including the bonus.
-  if (p.permanentBan) { volumeBonus.bonusEgp = 0; volumeBonus.note = 'Volume bonus forfeited (permanent ban).'; vbDue.dueEgp = 0; }
+  // v2.1.16 (audit A14, step 7) — a permanent ban HELD the volume bonus
+  // too (terms §10): the still-due amount joins the held total, the
+  // earned amount stays visible with a hold note, nothing is paid now.
+  if (p.permanentBan) {
+    const heldBonus = vbDue.dueEgp || 0;
+    if (heldBonus > 0) totals.heldPendingObjectionEgp += heldBonus;
+    volumeBonus.heldEgp = heldBonus;
+    volumeBonus.note = 'Volume bonus held pending objection (permanent ban).';
+    vbDue.dueEgp = 0;
+  }
   totals.volumeBonusEgp = vbDue.dueEgp;
   totals.appOwesProviderEgp += vbDue.dueEgp;
   const promoNow = activePromo();
@@ -4685,6 +5361,10 @@ router.get('/providers/wallet', requireAuth, requireRole('provider'), (req, res)
     // v2.0.8 — discipline state, so the provider sees warnings/suspension
     // in their own wallet screen (and why their radar is closed).
     suspended: !!p.suspended, permanentBan: !!p.permanentBan,
+    // v2.1.16 (audit A14, step 7) — ban-hold state for the wallet UI:
+    // held-until (7 days from the ban), whether the window has expired,
+    // and the admin decision once made (release | deduct).
+    banHold: banHoldFor(p, nowMs),
     warnings: p.warnings || [],
     note: 'Weekly settlement every Thursday (Uber-style ledger). If you collected cash by hand, the app share shows as "you owe the app" and is due on Thursday.',
     ledger, totals, settlements: mySettlements,
@@ -4954,12 +5634,19 @@ router.post('/providers/interview/submit', requireAuth, requireRole('provider'),
   }
   p.interviewPoints = interviewPoints;
   p.interviewScore = { scores, total };
+  // v2.1.16 (audit B15, step 6): record that this interview was
+  // UNPROCTORED, on the provider record and on the attempt itself.
+  p.interviewProctored = false;
   p.interviewEnglishCorrect = enCorrect;
   p.interviewEnglishTotal = 3;
   const attempt = {
     attemptId: active.attemptId, startedAt: active.startedAt, submittedAt: nowIso(),
     scores, total, passed: status === 'passed', status, redFlag, redFlagQuestions: redFlag ? redFlagQuestions : [],
     canRetakeAt, attemptsLeft,
+    // v2.1.16 (audit B15, step 6): unproctored in-app MCQ test — no
+    // identity check, no proctor. The points still count toward tiers
+    // only after the identity document is admin-verified (points.js).
+    interviewProctored: false,
     english,
   };
   rec.attempts.push(attempt);
@@ -5128,6 +5815,22 @@ router.post('/tourist-bookings', requireAuth, requireRole('patient'), (req, res)
   const svc = cat.TOURIST_SERVICES[b.serviceCode];
   if (!svc) return bad(res, 400, 'Valid tourist serviceCode required (tourist_doctor, tourist_iv, tourist_dressing, tourist_nurse).');
   if (isReservedId(b.serviceCode)) return bad(res, 400, 'Valid tourist serviceCode required.');
+  // v2.1.16 (audit A12 + A2/B1, step 3) — tourist IV fluids are
+  // high-risk: the same gates as the main booking path — explicit written
+  // consent against the service risk text + an UPLOADED doctor-order
+  // document that actually exists (with order date + ordering doctor's
+  // licence). No order = no booking. requireHighRiskConsent covers
+  // tourist_iv because it is in HIGH_RISK_SERVICES.
+  if (requireHighRiskConsent(req, res, b.serviceCode)) return;
+  const doctorOrder = b.doctorOrder && typeof b.doctorOrder === 'object' ? b.doctorOrder : null;
+  const orderFreeText = doctorOrder && String(doctorOrder.doctorName || '').trim() && String(doctorOrder.orderNumber || '').trim()
+    ? { doctorName: String(doctorOrder.doctorName).trim().slice(0, 120), orderNumber: String(doctorOrder.orderNumber).trim().slice(0, 80) }
+    : null;
+  let orderDoc = null;
+  if (cat.isHighRiskService(b.serviceCode)) {
+    orderDoc = validateDoctorOrder(req, res, req.user.phone);
+    if (!orderDoc) return;
+  }
   const currency = (b.currency || 'usd').toLowerCase();
   if (!['usd', 'eur'].includes(currency)) return bad(res, 400, 'currency must be usd or eur.');
   if (!['cash_receipt', 'instapay', 'card'].includes(b.paymentMethod)) return bad(res, 400, 'paymentMethod must be cash_receipt, instapay or card.');
@@ -5196,6 +5899,17 @@ router.post('/tourist-bookings', requireAuth, requireRole('patient'), (req, res)
     paymentMethod: b.paymentMethod, respectCharterAccepted: true,
     payerRole: b.payerRole || null, // v2.1.13 (H6)
     termsAcceptedVersion: config.termsVersion, termsAcceptedAt: nowIso(),
+    // v2.1.16 (audit A12 + A2/B1, step 3) — uploaded doctor-order
+    // document + explicit consent against the service risk text for
+    // high-risk tourist services (tourist_iv), mirroring POST /bookings.
+    // The free-text doctorOrder is display info only when sent.
+    doctorOrder: orderFreeText,
+    doctorOrderDocumentId: orderDoc ? orderDoc.documentId : null,
+    doctorOrderDate: orderDoc ? orderDoc.date : null,
+    doctorOrderDoctorLicense: orderDoc ? orderDoc.license : null,
+    doctorOrderConfirmed: cat.isHighRiskService(b.serviceCode) ? false : b.doctorOrderConfirmed === true,
+    doctorOrderSeenByProvider: false,
+    consent: cat.isHighRiskService(b.serviceCode) ? buildHighRiskConsent(b.serviceCode) : null,
     triage: { dangerSigns: danger, notes: triage.notes || null },
     insurer: b.insurer || null, policyNo: b.policyNo || null, passportNo: b.passportNo ? `****${String(b.passportNo).slice(-4)}` : null,
     nationality: b.nationality || null, diagnosis: b.diagnosis || null,
@@ -5215,13 +5929,17 @@ router.post('/tourist-bookings', requireAuth, requireRole('patient'), (req, res)
   store.data.bookings[id] = booking;
   if (vou) { vou.status = 'used'; vou.usedAt = nowIso(); vou.usedBookingId = id; }
   store.audit('tourist_booking.created', req.user.phone, { bookingId: id, serviceCode: b.serviceCode, amountForeign: booking.amountForeign, currency, voucherId: booking.voucherId, voucherDiscountEgp: booking.voucherDiscountEgp });
+  if (cat.isHighRiskService(b.serviceCode)) store.audit('booking.high_risk_consent', req.user.phone, { bookingId: id, serviceCode: b.serviceCode }); // v2.1.16 (audit A12)
   recordTermsAcceptance(req.user.phone);
   store.save();
   res.status(201).json(pubBooking(req, booking));
 });
 
-// Insurance report — Phase 1: stamped ELECTRONIC report only (EN/DE).
-// The tourist submits it to their insurer themselves. No direct billing.
+// Insurance report — Phase 1: app-generated VISIT SUMMARY only (EN/DE).
+// NOT a medical certificate: no diagnosis, no stamp, no signature —
+// nobody signs this summary, and the app has no doctor-signature
+// process. The tourist submits it to their insurer themselves.
+// No direct billing.
 router.get('/bookings/:id/insurance-report', requireAuth, (req, res) => {
   const b = loadBooking(req, res);
   if (!b) return;
@@ -5249,8 +5967,7 @@ router.get('/bookings/:id/insurance-report', requireAuth, (req, res) => {
     : Math.round(items.reduce((s, x) => s + x.amount, 0) * 100) / 100;
   // v2.1.1 (M4): procedures/medications lines from booking data when
   // present (procedures[] / medications[] on the booking, or the single
-  // service as a fallback). No placeholder diagnosis text is invented
-  // beyond the neutral "see treatment notes" fallback already used.
+  // service as a fallback).
   const procedures = Array.isArray(b.procedures) && b.procedures.length
     ? b.procedures.map((x) => ({ service: String(typeof x === 'string' ? x : x.service || x.name || '').slice(0, 200), at: (x && x.at) || b.providerConfirmedAt || b.createdAt }))
     : [{ service: b.serviceName, at: b.providerConfirmedAt || b.createdAt }];
@@ -5259,32 +5976,45 @@ router.get('/bookings/:id/insurance-report', requireAuth, (req, res) => {
     : (b.medicationNotes ? [String(b.medicationNotes).slice(0, 500)] : []);
   const report = {
     reportId: `INS-${b.id}`,
+    reportType: 'visit_summary',
+    title: lang === 'de' ? 'Besuchszusammenfassung / Rechnung' : 'Visit summary / Invoice',
     language: lang,
     issuedAt: nowIso(),
     patient: { name: b.patientName, nationality: b.nationality || null, passport: b.passportNo || null, insurer: b.insurer || null, policyNo: b.policyNo || null },
-    diagnosis: b.diagnosis || (lang === 'de' ? 'Siehe Behandlungsnotizen' : 'See treatment notes'),
+    // v2.1.16 (audit A9): NO diagnosis field in this report at all. A
+    // diagnosis may only appear on a doctor-signed report, and the app
+    // has no doctor-signature process — so the diagnosis is omitted
+    // entirely, and the note below says so in plain words.
+    diagnosisNote: lang === 'de'
+      ? 'Keine Diagnose enthalten — dies ist eine von der App erstellte Besuchszusammenfassung, kein ärztliches Attest, und sie trägt keine Unterschrift.'
+      : 'No diagnosis included — this is an app-generated visit summary, not a medical certificate, and it carries no signature.',
     procedures,
     medications,
     vitals: b.vitals || null,
     invoice: { items, total: invoiceTotal, currency: cur, totalEgp: b.amountPayableEgp ?? b.amountEgp },
-    provider: p ? { name: p.name, role: p.role, license: `****${p.licenseLast4}`, licenseVerified: p.status === 'verified' } : null,
-    stamp: {
-      text: lang === 'de' ? 'Elektronisch gestempelt — Shifa Care, El Quseir' : 'Electronically stamped — Shifa Care, El Quseir',
-      signature: p ? `${p.name} (provider signature on file)` : 'pending provider assignment',
-      note: lang === 'de'
-        ? 'Phase 1: Nur elektronischer Bericht. Der Gast reicht ihn selbst bei seiner Versicherung ein. Keine Direktabrechnung.'
-        : 'Phase 1: stamped electronic report only. The tourist submits it to their insurer themselves. No direct billing.',
-    },
+    // v2.1.16 (audit A9): registrationStatus is ONLY the provider's
+    // status as recorded in the app — it does not imply any registry or
+    // licence check.
+    provider: p ? { name: p.name, role: p.role, license: `****${p.licenseLast4}`, registrationStatus: p.status } : null,
+    // v2.1.16 (audit A9): no stamp and no signature — nobody signs this
+    // summary.
+    signature: null,
+    notice: lang === 'de'
+      ? 'Von der App erstellte Besuchszusammenfassung — kein ärztliches Attest, keine Diagnose, keine Unterschrift. Der Gast reicht sie selbst bei seiner Versicherung ein. Keine Direktabrechnung.'
+      : 'App-generated visit summary — not a medical certificate, no diagnosis, no signature. The tourist submits it to their insurer themselves. No direct billing.',
   };
   if (req.query.format === 'html' || (req.headers.accept || '').includes('text/html')) {
     const t = lang === 'de'
-      ? { title: 'Medizinischer Bericht / Rechnung', patient: 'Patient', diagnosis: 'Diagnose', procedures: 'Behandlungen', vitals: 'Vitalzeichen', invoice: 'Rechnung', total: 'Gesamt', provider: 'Behandler', stamp: 'Stempel / Unterschrift' }
-      : { title: 'Medical Report / Invoice', patient: 'Patient', diagnosis: 'Diagnosis', procedures: 'Procedures', vitals: 'Vital signs', invoice: 'Invoice', total: 'Total', provider: 'Provider', stamp: 'Stamp / Signature' };
+      ? { title: 'Besuchszusammenfassung / Rechnung', patient: 'Patient', procedures: 'Behandlungen', vitals: 'Vitalzeichen', invoice: 'Rechnung', total: 'Gesamt', provider: 'Behandler' }
+      : { title: 'Visit summary / Invoice', patient: 'Patient', procedures: 'Procedures', vitals: 'Vital signs', invoice: 'Invoice', total: 'Total', provider: 'Provider' };
     // v2.1.1 (audit #13 / L2): EVERY interpolated field is HTML-escaped,
     // and the HTML is served with a strict CSP + nosniff.
     const esc = escapeHtml;
     const medsHtml = report.medications.length ? `<h2>${lang === 'de' ? 'Medikamente' : 'Medications'}</h2><ul>${report.medications.map((m) => `<li>${esc(m)}</li>`).join('')}</ul>` : '';
-    const html = `<!DOCTYPE html><html lang="${lang}"><head><meta charset="utf-8"><title>${esc(t.title)} ${esc(report.reportId)}</title></head><body><h1>Shifa Care — ${esc(t.title)}</h1><p>${esc(report.reportId)} · ${esc(report.issuedAt)}</p><h2>${esc(t.patient)}</h2><p>${esc(report.patient.name)}${report.patient.nationality ? ` · ${esc(report.patient.nationality)}` : ''}${report.patient.passport ? ` · Passport ${esc(report.patient.passport)}` : ''}</p><h2>${esc(t.diagnosis)}</h2><p>${esc(report.diagnosis)}</p><h2>${esc(t.procedures)}</h2><ul>${report.procedures.map((x) => `<li>${esc(x.service)}</li>`).join('')}</ul>${medsHtml}<h2>${esc(t.vitals)}</h2><p>${report.vitals ? esc(JSON.stringify(report.vitals)) : '—'}</p><h2>${esc(t.invoice)}</h2><table><tr><th>Item</th><th>Amount</th></tr>${report.invoice.items.map((i) => `<tr><td>${esc(i.item)}</td><td>${esc(i.amount)} ${esc(i.currency)}</td></tr>`).join('')}<tr><td><b>${esc(t.total)}</b></td><td><b>${esc(report.invoice.total)} ${esc(report.invoice.currency)} (${esc(report.invoice.totalEgp)} EGP)</b></td></tr></table><h2>${esc(t.provider)}</h2><p>${report.provider ? `${esc(report.provider.name)} (${esc(report.provider.role)}) — Licence ****${esc(p.licenseLast4)}` : '—'}</p><div><b>${esc(report.stamp.text)}</b><br>${esc(report.stamp.signature)}<br><small>${esc(report.stamp.note)}</small></div></body></html>`;
+    // v2.1.16 (audit A9): the HTML shows the same visit summary — no
+    // diagnosis section, no stamp/signature block, only the notice and
+    // the provider's registration status as recorded in the app.
+    const html = `<!DOCTYPE html><html lang="${lang}"><head><meta charset="utf-8"><title>${esc(t.title)} ${esc(report.reportId)}</title></head><body><h1>Shifa Care — ${esc(t.title)}</h1><p>${esc(report.reportId)} · ${esc(report.issuedAt)}</p><p><i>${esc(report.notice)}</i></p><h2>${esc(t.patient)}</h2><p>${esc(report.patient.name)}${report.patient.nationality ? ` · ${esc(report.patient.nationality)}` : ''}${report.patient.passport ? ` · Passport ${esc(report.patient.passport)}` : ''}</p><p><small>${esc(report.diagnosisNote)}</small></p><h2>${esc(t.procedures)}</h2><ul>${report.procedures.map((x) => `<li>${esc(x.service)}</li>`).join('')}</ul>${medsHtml}<h2>${esc(t.vitals)}</h2><p>${report.vitals ? esc(JSON.stringify(report.vitals)) : '—'}</p><h2>${esc(t.invoice)}</h2><table><tr><th>Item</th><th>Amount</th></tr>${report.invoice.items.map((i) => `<tr><td>${esc(i.item)}</td><td>${esc(i.amount)} ${esc(i.currency)}</td></tr>`).join('')}<tr><td><b>${esc(t.total)}</b></td><td><b>${esc(report.invoice.total)} ${esc(report.invoice.currency)} (${esc(report.invoice.totalEgp)} EGP)</b></td></tr></table><h2>${esc(t.provider)}</h2><p>${report.provider ? `${esc(report.provider.name)} (${esc(report.provider.role)}) — Licence ****${esc(p.licenseLast4)} · ${lang === 'de' ? 'Registrierungsstatus in der App' : 'Registration status in the app'}: ${esc(report.provider.registrationStatus)}` : '—'}</p></body></html>`;
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'");
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -5342,18 +6072,19 @@ router.post('/npwt/calculate', requireAuth, (req, res) => {
     reference: 'A single full dressing ≈ 1,150 EGP; a full 14-day course (5 dressings) ≈ 5,250–6,250 EGP.',
     requiresDoctorOrder: true,
     doctorOrderProvided: req.body?.doctorOrderProvided === true,
-    warning: req.body?.doctorOrderProvided === true ? null : 'A written doctor order (doctor name + order number) is required before starting NPWT, plus the safety checklist (foam count in/out, bleeding check, canister status) and a wound photo at every visit. Real NPWT device with true negative pressure only.',
+    warning: req.body?.doctorOrderProvided === true ? null : 'An uploaded doctor-order document (with order date and ordering doctor\u2019s licence number) is required before starting NPWT, plus the safety checklist (foam count in/out, bleeding check, canister status) and a wound photo at every visit. Real NPWT device with true negative pressure only.',
   });
 });
 
 // v2.1.0 — real NPWT booking (was calculator-only in the app).
-// HIGH-risk service: a written doctor order is REQUIRED (doctor name +
-// order number), and the NPWT safety checklist must be attested at
-// booking (foam count in/out, bleeding check, canister status, wound
-// photo to be provided at the first visit). The provider must ALSO
-// complete the generic high-risk safety checklist before finishing the
-// visit (see complete-provider) — the booking-time checklist is the
-// NPWT-specific one, not a substitute.
+// HIGH-risk service: an UPLOADED doctor-order document is REQUIRED (with
+// order date + ordering doctor's licence), and the NPWT safety checklist
+// must be attested at booking (foam count in/out, bleeding check,
+// canister status — three items; the old wound-photo promise is gone,
+// step 3: the photo is required at COMPLETION instead). The provider
+// must ALSO complete the generic high-risk safety checklist before
+// finishing the visit (see complete-provider) — the booking-time
+// checklist is the NPWT-specific one, not a substitute.
 // Pricing = NPWT total (calculator above) + the standard distance fee.
 // The loyalty voucher applies like any other booking (amount >= 300).
 router.post('/npwt/bookings', requireAuth, (req, res) => {
@@ -5368,19 +6099,28 @@ router.post('/npwt/bookings', requireAuth, (req, res) => {
   const calc = calculateNpwt(req.body);
   if (calc.error) return bad(res, 400, calc.error);
   // v2.1.1 — explicit written consent (NPWT is high-risk; same gate,
-  // same consentGiven field as POST /bookings).
+  // same consent fields as POST /bookings).
   if (requireHighRiskConsent(req, res, 'npwt')) return;
-  // Doctor's order — REQUIRED (high-risk gate, same as suture removal).
+  // v2.1.16 (audit A2, step 3) — Doctor's order: an UPLOADED document
+  // that actually exists (with order date + ordering doctor's licence),
+  // not a free-text name + number.
+  const orderDoc = validateDoctorOrder(req, res, req.user.phone);
+  if (!orderDoc) return;
   const doctorOrder = b.doctorOrder && typeof b.doctorOrder === 'object' ? b.doctorOrder : null;
-  if (!doctorOrder || !String(doctorOrder.doctorName || '').trim() || !String(doctorOrder.orderNumber || '').trim()) {
-    return bad(res, 400, 'NPWT requires a written doctor order (ordering doctor name + order number). No order = no booking.');
-  }
-  // NPWT safety checklist — all four attestations required at booking.
+  const orderFreeText = doctorOrder && String(doctorOrder.doctorName || '').trim() && String(doctorOrder.orderNumber || '').trim()
+    ? { doctorName: String(doctorOrder.doctorName).trim().slice(0, 120), orderNumber: String(doctorOrder.orderNumber).trim().slice(0, 80) }
+    : null;
+  // NPWT safety checklist — three attestations required at booking,
+  // stored VERBATIM as submitted. The old fourth item
+  // (woundPhotoConfirmed — a photo "to be provided at the first visit")
+  // is REMOVED (audit B2, step 3): a photo that does not exist yet cannot
+  // be honestly attested. The wound photo is required at COMPLETION
+  // instead (see complete-provider + needsWoundPhotoAtCompletion).
   const sc = req.body?.safetyChecklist || {};
-  const npwtChecklist = ['foamCountConfirmed', 'bleedingChecked', 'canisterChecked', 'woundPhotoConfirmed'];
+  const npwtChecklist = ['foamCountConfirmed', 'bleedingChecked', 'canisterChecked'];
   const missing = npwtChecklist.filter((k) => sc[k] !== true);
   if (missing.length) {
-    return bad(res, 400, `NPWT safety checklist incomplete (missing: ${missing.join(', ')}). Foam count in/out, bleeding check, canister status and a wound photo at the first visit are all required.`, { required: npwtChecklist, missing });
+    return bad(res, 400, `NPWT safety checklist incomplete (missing: ${missing.join(', ')}). Foam count in/out, bleeding check and canister status are all required.`, { required: npwtChecklist, missing });
   }
   const triage = b.triage || {};
   const danger = Array.isArray(triage.dangerSigns) ? triage.dangerSigns.filter((x) => cat.DANGER_SIGNS.includes(x)) : [];
@@ -5429,14 +6169,22 @@ router.post('/npwt/bookings', requireAuth, (req, res) => {
     paymentMethod: b.paymentMethod, respectCharterAccepted: true,
     payerRole: b.payerRole || null, // v2.1.13 (H6)
     termsAcceptedVersion: config.termsVersion, termsAcceptedAt: nowIso(),
-    doctorOrder: { doctorName: String(doctorOrder.doctorName).trim().slice(0, 120), orderNumber: String(doctorOrder.orderNumber).trim().slice(0, 80) },
-    doctorOrderConfirmed: true, doctorOrderSeenByProvider: false,
+    // v2.1.16 (audit A2/B1/B2, step 3) — uploaded order document (+ date
+    // + licence) and consent against the NPWT risk text. The free-text
+    // doctorOrder is display info only when sent. doctorOrderConfirmed
+    // is false until the provider confirms against the stored document
+    // at completion.
+    doctorOrder: orderFreeText,
+    doctorOrderDocumentId: orderDoc.documentId,
+    doctorOrderDate: orderDoc.date,
+    doctorOrderDoctorLicense: orderDoc.license,
+    doctorOrderConfirmed: false, doctorOrderSeenByProvider: false,
     // v2.1.1 — explicit written consent (NPWT is high-risk).
-    consent: { given: true, at: nowIso(), version: '1.0' },
+    consent: buildHighRiskConsent('npwt'),
     npwt: {
       days: calc.days, dressings: calc.dressings,
-      doctorOrder: { doctorName: String(doctorOrder.doctorName).trim().slice(0, 120), orderNumber: String(doctorOrder.orderNumber).trim().slice(0, 80) },
-      safetyChecklist: { foamCountConfirmed: true, bleedingChecked: true, canisterChecked: true, woundPhotoConfirmed: true },
+      doctorOrder: orderFreeText,
+      safetyChecklist: { foamCountConfirmed: sc.foamCountConfirmed === true, bleedingChecked: sc.bleedingChecked === true, canisterChecked: sc.canisterChecked === true },
       breakdown: calc.breakdown,
     },
     triage: { dangerSigns: danger, notes: triage.notes || null },
@@ -5473,6 +6221,28 @@ router.post('/postop', requireAuth, requireRole('patient'), (req, res) => {
   if (!b.patientName) return bad(res, 400, 'patientName required.');
   if (!b.surgeryType) return bad(res, 400, 'surgeryType required.');
   if (!['cash_receipt', 'instapay'].includes(b.paymentMethod)) return bad(res, 400, 'paymentMethod must be cash_receipt or instapay.');
+  // v2.1.16 (audit A4 + A2/B1, step 3) — post-op care is HIGH-risk until
+  // medically reviewed: the same triage rejection, explicit written
+  // consent (against the postop risk text) and doctor-order gates as
+  // every high-risk service. The order here is a surgeon
+  // discharge/transfer order DOCUMENT that must actually exist on the
+  // patient's record, with its date and the surgeon's licence number.
+  if (requireHighRiskConsent(req, res, 'postop')) return;
+  const orderDoc = validateDoctorOrder(req, res, req.user.phone);
+  if (!orderDoc) return;
+  const doctorOrderDocumentId = orderDoc.documentId;
+  // Emergency triage — ANY danger sign rejects the booking, exactly
+  // like the main booking path (422 emergency_triage).
+  const triage = b.triage || {};
+  const danger = Array.isArray(triage.dangerSigns) ? triage.dangerSigns.filter((x) => cat.DANGER_SIGNS.includes(x)) : [];
+  if (triageRejects(triage)) {
+    store.audit('postop.triage_rejected', req.user.phone, { danger });
+    return res.status(422).json({
+      error: 'emergency_triage',
+      message: 'Danger sign detected. Do NOT book a home visit — call the ambulance now.',
+      ambulance: '123', danger_signs: danger,
+    });
+  }
   const priced = priceBooking({ serviceCode: 'postop', distanceKm: b.distanceKm, hotelId: b.hotelId, transport: b.transport });
   if (priced.error === 'distance_required') return res.status(400).json({ error: 'distance_required', message: 'distanceKm or hotelId is required — the distance cannot be assumed to be 0.' });
   if (priced.error) return bad(res, 400, priced.error);
@@ -5490,7 +6260,7 @@ router.post('/postop', requireAuth, requireRole('patient'), (req, res) => {
   const booking = {
     id, kind: 'postop', city: b.city || cat.DEFAULT_CITY, patientPhone: req.user.phone, patientName: capStr(b.patientName, 120),
     serviceCode: 'postop', serviceName: cat.SERVICES.postop.name_en, status: 'held',
-    category: 'nursing', riskLevel: 'standard',
+    category: 'nursing', riskLevel: cat.SERVICES.postop.riskLevel || 'standard',
     preferredProviderId: b.preferredProviderId || null,
     night: isNight(b.scheduledAt),
     amountEgp: priced.totalEgp, baseEgp: priced.baseEgp, distanceFeeEgp: priced.distanceFeeEgp,
@@ -5505,7 +6275,15 @@ router.post('/postop', requireAuth, requireRole('patient'), (req, res) => {
     paymentMethod: b.paymentMethod, respectCharterAccepted: true,
     payerRole: b.payerRole || null, // v2.1.13 (H6)
     termsAcceptedVersion: config.termsVersion, termsAcceptedAt: nowIso(),
-    triage: { dangerSigns: [], notes: null },
+    // v2.1.16 (audit A4 + A2/B1, step 3) — the real triage answers
+    // (rejected above when they trip), the surgeon order document
+    // reference (+ date + licence) and the recorded explicit consent
+    // against the postop risk text. riskLevel comes from the catalog ('high').
+    doctorOrderDocumentId,
+    doctorOrderDate: orderDoc.date,
+    doctorOrderDoctorLicense: orderDoc.license,
+    consent: buildHighRiskConsent('postop'),
+    triage: { dangerSigns: danger, notes: triage.notes ? capStr(triage.notes, 1000) : null },
     surgeryType: b.surgeryType, surgeonInstructions: b.surgeonInstructions || null,
     dressingSchedule: b.dressingSchedule || null, drainNotes: b.drainNotes || null,
     address: b.address || null, scheduledAt: b.scheduledAt || null, notes: b.notes || null,
@@ -5522,7 +6300,7 @@ router.post('/postop', requireAuth, requireRole('patient'), (req, res) => {
   attachReceipt(booking, receiptParsedPostop);
   store.data.bookings[id] = booking;
   if (vou) { vou.status = 'used'; vou.usedAt = nowIso(); vou.usedBookingId = id; }
-  store.audit('postop.created', req.user.phone, { bookingId: id, surgeryType: b.surgeryType, totalEgp: booking.amountEgp, voucherId: booking.voucherId, voucherDiscountEgp: booking.voucherDiscountEgp });
+  store.audit('postop.created', req.user.phone, { bookingId: id, surgeryType: b.surgeryType, totalEgp: booking.amountEgp, voucherId: booking.voucherId, voucherDiscountEgp: booking.voucherDiscountEgp, doctorOrderDocumentId });
   recordTermsAcceptance(req.user.phone);
   store.save();
   res.status(201).json(pubBooking(req, booking));
@@ -5822,6 +6600,11 @@ router.post('/admin/providers/:id/verify', requireAdmin, (req, res) => {
   // file — a provider must never be activated on documents alone.
   if (p.interviewStatus !== 'passed') return res.status(409).json({ error: 'interview_required', message: 'Cannot verify: the provider has not passed the acceptance interview yet (interviewStatus must be passed).' });
   if (!p.licenseHash && !p.licenseLast4) return res.status(409).json({ error: 'license_required', message: 'Cannot verify: no licence on file for this provider.' });
+  // v2.1.16 (audit A10, step 6): same activation gate as the
+  // applications approve endpoint — admin-verified licence document
+  // AND admin-verified identity document, for every active provider.
+  if (!licenceDocumentVerified(p)) return res.status(409).json({ error: 'license_document_required', message: 'Cannot verify: no admin-verified licence document on file. The provider must upload a licence document (kind licence) and the admin must verify it first.' });
+  if (!identityDocumentVerified(p)) return res.status(409).json({ error: 'identity_document_required', message: 'Cannot verify: no admin-verified identity document on file. The provider must upload an identity document (kind id) and the admin must verify it first.' });
   // v2.1.14 — ATS hard gates: approval is refused while any gate
   // fails (qualification / licence / national ID / >=1 certificate).
   const gates = atsGateCheck(p);
@@ -5835,23 +6618,136 @@ router.post('/admin/providers/:id/verify', requireAdmin, (req, res) => {
   }
   // v2.1.1 (audit #29): the admin sets the VERIFIED role — the role is
   // no longer purely self-selected at registration.
-  if (req.body?.role) {
-    if (!['assistant', 'nurse', 'doctor', 'physio'].includes(req.body.role)) return bad(res, 400, 'role must be assistant, nurse, doctor or physio.');
-    p.role = req.body.role;
-    p.providerType = req.body.role;
+  // v2.1.16 (audit B13, step 6): changing a role UP to doctor/physio
+  // is now a TWO-STEP flow. A single admin request only RECORDS a
+  // pending change (pendingRoleChange) and does NOT apply it; a second,
+  // different admin must approve it (POST /admin/providers/:id/
+  // verify-role, or this endpoint with confirmRoleChange:true and a
+  // different approvedBy name). The upgrade also requires a VERIFIED
+  // licence document for THAT profession. Role changes DOWNWARD or to
+  // assistant/nurse keep the existing single-admin path and apply at
+  // once. Every applied role change is audit-logged with the prior
+  // role (admin.role_changed: from/to/requestedBy/approvedBy).
+  const requestedRole = req.body?.role || req.body?.providerType || null;
+  if (req.body?.role && req.body?.providerType && req.body.role !== req.body.providerType) {
+    return bad(res, 400, 'role and providerType must agree.');
   }
-  if (req.body?.providerType) {
-    if (!['assistant', 'nurse', 'doctor', 'physio'].includes(req.body.providerType)) return bad(res, 400, 'providerType must be assistant, nurse, doctor or physio.');
-    p.providerType = req.body.providerType;
-    p.role = req.body.providerType;
+  if (requestedRole && !['assistant', 'nurse', 'doctor', 'physio'].includes(requestedRole)) return bad(res, 400, 'role must be assistant, nurse, doctor or physio.');
+  let pendingRoleChangeRecorded = null;
+  // The confirm step below may only approve a pending change that
+  // ALREADY existed when this request arrived — one request can never
+  // both request and approve the same change.
+  const hadPendingRoleChange = !!(p.pendingRoleChange && p.pendingRoleChange.to);
+  if (requestedRole && requestedRole !== p.role && req.body?.confirmRoleChange !== true) {
+    const adminName = adminLabel(req);
+    if (requestedRole === 'doctor' || requestedRole === 'physio') {
+      // (a) verified profession-matched licence document.
+      if (!licenceDocumentVerified(p)) return res.status(409).json({ error: 'license_document_required', message: `Cannot change the role to ${requestedRole}: no admin-verified licence document on file for this provider.` });
+      if (p.licenseVerifiedProfession && p.licenseVerifiedProfession !== requestedRole) {
+        return res.status(409).json({ error: 'license_profession_mismatch', message: `Cannot change the role to ${requestedRole}: the verified licence document is for ${p.licenseVerifiedProfession}, not ${requestedRole}. Verify the ${requestedRole} licence document first.` });
+      }
+      // A supplied specialty is validated now (it is required at
+      // approval time for doctors); an invalid one fails fast.
+      let pendingSpecialty = null;
+      if (req.body?.specialty != null) {
+        pendingSpecialty = String(req.body.specialty).trim();
+        if (!cat.DOCTOR_SPECIALTIES.includes(pendingSpecialty)) return bad(res, 400, `specialty must be one of: ${cat.DOCTOR_SPECIALTIES.join(', ')}.`);
+      }
+      // (b) two-step: record PENDING, do NOT apply the role.
+      p.pendingRoleChange = {
+        to: requestedRole,
+        requestedBy: adminName,
+        requestedAt: nowIso(),
+        reason: String(req.body?.reason || '').slice(0, 500) || null,
+        specialty: pendingSpecialty,
+      };
+      pendingRoleChangeRecorded = p.pendingRoleChange;
+      store.audit('admin.role_change_requested', 'admin', { providerId: p.id, from: p.role, to: requestedRole, requestedBy: adminName, reason: p.pendingRoleChange.reason });
+    } else {
+      const from = p.role;
+      p.role = requestedRole;
+      p.providerType = requestedRole;
+      store.audit('admin.role_changed', 'admin', { providerId: p.id, from, to: requestedRole, requestedBy: adminName, approvedBy: adminName });
+    }
+  }
+  // Second step via this endpoint: confirmRoleChange:true with a
+  // DIFFERENT admin name applies a pending doctor/physio change that
+  // already existed before this request (see hadPendingRoleChange).
+  if (req.body?.confirmRoleChange === true) {
+    if (!hadPendingRoleChange) return res.status(409).json({ error: 'no_pending_role_change', message: 'No pending role change to confirm. Request one first (POST /api/admin/providers/:id/verify with role doctor or physio).' });
+    const pending = p.pendingRoleChange;
+    const approvedBy = String(req.body?.approvedBy || '').trim();
+    if (!approvedBy || approvedBy.length < 2) return bad(res, 400, 'approvedBy (the approving admin name) is required and must differ from the requesting admin.');
+    if (approvedBy === pending.requestedBy) return res.status(409).json({ error: 'same_admin', message: 'The approving admin must be different from the admin who requested the role change.' });
+    if (!licenceDocumentVerified(p) || (p.licenseVerifiedProfession && p.licenseVerifiedProfession !== pending.to)) {
+      return res.status(409).json({ error: 'license_document_required', message: `Cannot approve the role change to ${pending.to}: no admin-verified licence document for that profession.` });
+    }
+    let specialty = pending.specialty || null;
+    if (req.body?.specialty != null) {
+      specialty = String(req.body.specialty).trim();
+      if (!cat.DOCTOR_SPECIALTIES.includes(specialty)) return bad(res, 400, `specialty must be one of: ${cat.DOCTOR_SPECIALTIES.join(', ')}.`);
+    }
+    if (pending.to === 'doctor') {
+      specialty = specialty || p.specialty || (p.cv && p.cv.specialty) || null;
+      if (!specialty || !cat.DOCTOR_SPECIALTIES.includes(specialty)) return res.status(409).json({ error: 'specialty_required', message: 'A doctor needs a confirmed specialty from the approved list before the role change can be approved.' });
+    }
+    applyPendingRoleChange(p, approvedBy, specialty);
+  }
+  // A doctor's specialty must be confirmed at verification time: the
+  // admin may set/confirm it here (validated against the list); a
+  // doctor record with no listed specialty is refused.
+  if (req.body?.specialty != null && p.role === 'doctor') {
+    const sp = String(req.body.specialty).trim();
+    if (!cat.DOCTOR_SPECIALTIES.includes(sp)) return bad(res, 400, `specialty must be one of: ${cat.DOCTOR_SPECIALTIES.join(', ')}.`);
+    p.specialty = sp;
+    p.cv = { ...(p.cv || {}), specialty: sp };
+  }
+  if (p.role === 'doctor') {
+    const sp = p.specialty || (p.cv && p.cv.specialty) || null;
+    if (!sp || !cat.DOCTOR_SPECIALTIES.includes(sp)) return res.status(409).json({ error: 'specialty_required', message: 'A doctor needs a confirmed specialty from the approved list before verification.' });
   }
   p.status = 'verified';
   p.roleVerified = true;
   recomputeProviderPoints(p);
   refreshCvEvaluation(p);
-  store.audit('admin.provider_verified', 'admin', { providerId: p.id, verifiedCertificates: p.verifiedCertificates, role: p.role });
+  store.audit('admin.provider_verified', 'admin', { providerId: p.id, verifiedCertificates: p.verifiedCertificates, role: p.role, pendingRoleChange: pendingRoleChangeRecorded ? { to: pendingRoleChangeRecorded.to, requestedBy: pendingRoleChangeRecorded.requestedBy } : null });
   store.save();
   res.json(store.publicProvider(p, { admin: true, points: p.points }));
+});
+
+// v2.1.16 (audit B13, step 6) — second-admin approval of a pending
+// doctor/physio role change (see the verify endpoint above). The
+// approver is named in the body (approvedBy) and MUST differ from the
+// admin who requested the change (pendingRoleChange.requestedBy).
+// The app has one shared admin session (single ADMIN_PIN), so the two
+// admins are distinguished by their declared names, recorded in the
+// audit log — a procedural four-eyes check. The licence document is
+// re-checked (still verified for the target profession), and a doctor
+// change needs a confirmed specialty from the approved list.
+router.post('/admin/providers/:id/verify-role', requireAdmin, (req, res) => {
+  const p = store.data.providers[req.params.id];
+  if (!p) return res.status(404).json({ error: 'not_found', message: 'Provider not found.' });
+  const pending = p.pendingRoleChange;
+  if (!pending || !pending.to) return res.status(409).json({ error: 'no_pending_role_change', message: 'No pending role change for this provider. Request one first (POST /api/admin/providers/:id/verify with role doctor or physio).' });
+  if (!['doctor', 'physio'].includes(pending.to)) return res.status(409).json({ error: 'invalid_pending_role', message: 'Only doctor/physio role changes need a second approval.' });
+  const approvedBy = String(req.body?.approvedBy || req.body?.adminName || '').trim();
+  if (!approvedBy || approvedBy.length < 2) return bad(res, 400, 'approvedBy (the approving admin name) is required and must differ from the requesting admin.');
+  if (approvedBy === pending.requestedBy) return res.status(409).json({ error: 'same_admin', message: 'The approving admin must be different from the admin who requested the role change.' });
+  if (!licenceDocumentVerified(p)) return res.status(409).json({ error: 'license_document_required', message: `Cannot approve the role change to ${pending.to}: no admin-verified licence document on file.` });
+  if (p.licenseVerifiedProfession && p.licenseVerifiedProfession !== pending.to) {
+    return res.status(409).json({ error: 'license_profession_mismatch', message: `Cannot approve the role change to ${pending.to}: the verified licence document is for ${p.licenseVerifiedProfession}, not ${pending.to}.` });
+  }
+  let specialty = pending.specialty || null;
+  if (req.body?.specialty != null) {
+    specialty = String(req.body.specialty).trim();
+    if (!cat.DOCTOR_SPECIALTIES.includes(specialty)) return bad(res, 400, `specialty must be one of: ${cat.DOCTOR_SPECIALTIES.join(', ')}.`);
+  }
+  if (pending.to === 'doctor') {
+    specialty = specialty || p.specialty || (p.cv && p.cv.specialty) || null;
+    if (!specialty || !cat.DOCTOR_SPECIALTIES.includes(specialty)) return res.status(409).json({ error: 'specialty_required', message: 'A doctor needs a confirmed specialty from the approved list before the role change can be approved.' });
+  }
+  const applied = applyPendingRoleChange(p, approvedBy, specialty);
+  res.json({ ...store.publicProvider(p, { admin: true, points: p.points }), roleChanged: applied });
 });
 
 // v2.1.1 — admin interview decision (manual-review pass/fail, or allow a
@@ -6076,7 +6972,7 @@ router.post('/admin/launch-offer', requireAdmin, (req, res) => {
 });
 
 // ---------------------------------------------------------------- v2.1.14 — admin: provider bag
-// issue: sell the 3,150 EGP bag to the provider (one active bag at a
+// issue: sell the 4,000 EGP bag to the provider (one active bag at a
 // time); return: the provider gave the bag back — installments stop,
 // no further deduction; forfeit: the provider left WITHOUT returning
 // it — the remainder becomes a one-time debt at the next settlement
@@ -6194,7 +7090,8 @@ router.post('/admin/providers/:id/reevaluate', requireAdmin, (req, res) => {
 
 // ---------------------------------------------------------------- v2.0.8 — graduated discipline (warn / suspend / unsuspend)
 // Warning → temporary suspension (radar + accept + wallet actions
-// blocked) → permanent ban + forfeiture of pending settlement.
+// blocked) → permanent ban + HOLD of pending settlement (terms §10:
+// held for the 7-day objection window, never forfeited).
 // Warnings are visible to the provider in their own wallet screen.
 router.post('/admin/providers/:id/warn', requireAdmin, (req, res) => {
   const p = store.data.providers[req.params.id];
@@ -6216,6 +7113,12 @@ router.post('/admin/providers/:id/suspend', requireAdmin, (req, res) => {
   p.suspendedReason = reason;
   p.suspendedUntil = permanent ? null : (req.body?.until || new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString());
   p.permanentBan = permanent;
+  // v2.1.16 (audit A14, step 7) — the 7-day objection window runs from
+  // the ban: stamp permanentBanAt and clear any prior hold decision so
+  // a fresh ban starts a fresh hold. A temporary suspension clears both.
+  p.permanentBanAt = permanent ? nowIso() : null;
+  p.banHoldDecision = null;
+  p.banHoldDecidedAt = null;
   store.audit(permanent ? 'admin.provider_banned' : 'admin.provider_suspended', 'admin', { providerId: p.id, reason, until: p.suspendedUntil });
   store.save();
   // v2.1.13 (M25): the response includes how many active bookings the
@@ -6232,7 +7135,33 @@ router.post('/admin/providers/:id/unsuspend', requireAdmin, (req, res) => {
   p.suspendedUntil = null;
   p.suspendedReason = null;
   p.permanentBan = false;
+  // v2.1.16 (audit A14, step 7) — lifting the ban lifts the hold too:
+  // the held amounts compute normally again (no decision needed).
+  p.permanentBanAt = null;
+  p.banHoldDecision = null;
+  p.banHoldDecidedAt = null;
   store.audit('admin.provider_unsuspended', 'admin', { providerId: p.id });
+  store.save();
+  res.json(store.publicProvider(p, { admin: true }));
+});
+
+// v2.1.16 (audit A14, step 7) — admin resolves a permanent-ban hold
+// (terms §10): 'release' pays the held pending settlement out again,
+// 'deduct' confirms the deduction (the held lines become 'deducted').
+// One decision per ban; a second decision is a 409. The objection
+// itself reaches the admin as an in-app message (terms §10); the admin
+// records the outcome here, after the 7-day window or once an
+// objection is decided. The wallet reads this record on every load.
+router.post('/admin/providers/:id/ban-hold-decision', requireAdmin, (req, res) => {
+  const p = store.data.providers[req.params.id];
+  if (!p) return res.status(404).json({ error: 'not_found', message: 'Provider not found.' });
+  if (!p.permanentBan) return bad(res, 409, 'Provider is not permanently banned — there is no ban hold to decide.');
+  const decision = req.body?.decision;
+  if (!['release', 'deduct'].includes(decision)) return bad(res, 400, "decision must be 'release' or 'deduct'.");
+  if (p.banHoldDecision) return bad(res, 409, `Ban hold already decided: ${p.banHoldDecision}.`);
+  p.banHoldDecision = decision;
+  p.banHoldDecidedAt = nowIso();
+  store.audit('admin.ban_hold_decided', 'admin', { providerId: p.id, decision, heldUntil: banHoldFor(p, Date.now())?.heldUntil || null });
   store.save();
   res.json(store.publicProvider(p, { admin: true }));
 });
@@ -6287,7 +7216,9 @@ router.get('/admin/circumvention', requireAdmin, (req, res) => {
 
 // Resolve a circumvention report. Confirmed => the patient is refunded
 // in full (the visit was taken off-platform) and the provider's pending
-// settlement for it is forfeited. Rejected => the held release proceeds.
+// settlement for that visit is reversed as part of the refund (this is a
+// refund of one visit, NOT the §10 ban forfeiture — forfeiture no longer
+// exists). Rejected => the held release proceeds.
 router.post('/admin/circumvention/:reportId/resolve', requireAdmin, (req, res) => {
   const report = (store.data.circumventionReports || []).find((r) => r.id === req.params.reportId);
   if (!report) return res.status(404).json({ error: 'not_found', message: 'Circumvention report not found.' });
@@ -6348,8 +7279,9 @@ router.post('/admin/circumvention/:reportId/resolve', requireAdmin, (req, res) =
 // v2.0.1 — admin resolves a complaint. Accepted => full refund to the
 // patient (booking becomes 'refunded', provider/app shares removed from
 // the wallet; a cash refund is deducted from the provider's settleable
-// balance at Thursday settlement). Rejected => the held amount becomes
-// finally settleable at once (and a paused 'reviewed' release proceeds).
+// balance at Thursday settlement). Rejected => the recorded amount
+// becomes finally settleable at once (and a paused 'reviewed' release
+// proceeds).
 router.post('/admin/complaints/:reportId/resolve', requireAdmin, (req, res) => {
   const report = store.data.safetyReports.find((r) => r.id === req.params.reportId);
   if (!report) return res.status(404).json({ error: 'not_found', message: 'Complaint report not found.' });
@@ -6414,6 +7346,9 @@ router.post('/admin/complaints/:reportId/resolve', requireAdmin, (req, res) => {
 });
 
 router.get('/admin/sos', requireAdmin, (req, res) => {
+  // v2.1.16 (audit B6, step 7) — overdue complaints surface as escalated
+  // on read, not only after a sweep.
+  escalateOverdueComplaints();
   const open = req.query.open === 'true';
   const list = open ? store.data.sos.filter((s) => s.status === 'open') : store.data.sos;
   const overdue = Object.values(store.data.bookings)

@@ -1,5 +1,6 @@
 // Server-side constants: services, prices, hotels, MCQ bank, pricing rules.
 // NOTHING here is trusted from the client — all amounts are computed server-side.
+const crypto = require('crypto');
 
 // ---------------------------------------------------------------- services
 // EGP prices (Phase 1, El Quseir). Keys are the only valid serviceCode values.
@@ -13,8 +14,11 @@ const SERVICES = {
   dressing_2: { code: 'dressing_2', category: 'nursing', name_en: 'Wound dressing (two wounds)', name_ar: 'غيار جرحين', price_egp: 600, requires_vitals: true, requires_wound_photo: true },
   dressing_3: { code: 'dressing_3', category: 'nursing', name_en: 'Wound dressing (three wounds)', name_ar: 'غيار 3 جروح', price_egp: 700, requires_vitals: true, requires_wound_photo: true },
   package7: { code: 'package7', category: 'nursing', name_en: '7-dressing package', name_ar: 'باقة 7 غيارات', price_egp: 2750 },
-  vip: { code: 'vip', category: 'nursing', name_en: 'Rapid / VIP visit (20–30 min)', name_ar: 'وصول سريع / VIP', price_egp: 500 },
-  cannula: { code: 'cannula', category: 'nursing', name_en: 'Cannula only', name_ar: 'كانيولا فقط', price_egp: 450 },
+  vip: { code: 'vip', category: 'nursing', name_en: 'Rapid / VIP visit', name_ar: 'وصول سريع / VIP', price_egp: 500 },
+  // v2.1.16 (audit B4, 10 Dec 2026) — NURSE-ONLY: cannula insertion
+  // needs a qualified nurse/technician; a nursing assistant may never
+  // accept it (nurseOnly guard, enforced in routes.js radar + accept).
+  cannula: { code: 'cannula', category: 'nursing', name_en: 'Cannula only', name_ar: 'كانيولا فقط', price_egp: 450, nurseOnly: true },
   // v2.1.13 — owner decision 27 Nov 2026: cannula+IV fluids is STANDARD
   // risk (IV antibiotics and IV iron STAY high — anaphylaxis risk).
   // v2.1.14 launch price list: 500. It is NOT a written-consent service
@@ -36,16 +40,24 @@ const SERVICES = {
   // share (topup = 0); the offer is a harmless no-op until the owner
   // redefines it. See routes.js activeLaunchOffer.
   // v2.1.14 — launch price list (owner decision 29 Nov 2026): post-op
-  // care is 800 EGP (was 1,400) and covers FULL accompaniment of the
-  // patient from the moment they leave the operating room until they
-  // arrive home — the includes note below says so in both languages,
+  // care is 800 EGP (was 1,400) and covers accompaniment of the patient
+  // from the hospital to home after discharge, as pre-arranged with the
+  // hospital — the includes note below says so in both languages,
   // rendered under the service name exactly like physio_session.
-  postop: { code: 'postop', category: 'nursing', name_en: 'Post-operative care', name_ar: 'رعاية ما بعد العمليات', price_egp: 800,
-    includes_ar: 'تشمل الخدمة مرافقة وإقامة كاملة مع المريض من أول خروجه من غرفة العمليات حتى وصوله إلى المنزل.',
-    includes_en: 'Includes full accompaniment and stay with the patient from the moment they leave the operating room until they arrive home.' },
-  gp: { code: 'gp', category: 'nursing', name_en: 'GP home visit', name_ar: 'طبيب عام منزلي', price_egp: 750 },
-  specialist: { code: 'specialist', category: 'nursing', name_en: 'Specialist home visit', name_ar: 'أخصائي منزلي', price_egp: 1200 },
-  video: { code: 'video', category: 'nursing', name_en: 'Video consultation', name_ar: 'استشارة فيديو', price_egp: 450 },
+  // v2.1.16 (audit A4, 10 Dec 2026) — HIGH risk until medically
+  // reviewed: post-op care needs a triage rejection, a surgeon
+  // discharge/transfer order document and explicit written consent
+  // (gates in routes.js POST /postop); only a verified nurse (or
+  // doctor) may accept it, and the safety checklist applies at
+  // completion — the same gates as every high-risk service.
+  postop: { code: 'postop', category: 'nursing', name_en: 'Post-operative care', name_ar: 'رعاية ما بعد العمليات', price_egp: 800, riskLevel: 'high',
+    includes_ar: 'مرافقة المريض من المستشفى إلى المنزل بعد خروجه، حسب ترتيب مسبق مع المستشفى.',
+    includes_en: 'Accompaniment of the patient from the hospital to home after discharge, as pre-arranged with the hospital.' },
+  // v2.1.16 (audit A1, 10 Dec 2026) — category 'doctor': only a doctor
+  // may accept these (doctor-only gate in routes.js radar + accept).
+  gp: { code: 'gp', category: 'doctor', name_en: 'GP home visit', name_ar: 'طبيب عام منزلي', price_egp: 750 },
+  specialist: { code: 'specialist', category: 'doctor', name_en: 'Specialist home visit', name_ar: 'أخصائي منزلي', price_egp: 1200 },
+  video: { code: 'video', category: 'doctor', name_en: 'Video consultation', name_ar: 'استشارة فيديو', price_egp: 450 },
   // Nursing-assistant price depends on experience (years). Priced by band.
   assistant: { code: 'assistant', category: 'nursing', name_en: 'Nursing assistant visit', name_ar: 'زيارة مساعد تمريض', price_egp: null, experience_bands: [
     { min_years: 0, max_years: 1.99, price_egp: 450, label: '<2 years' },
@@ -87,7 +99,10 @@ const SERVICES = {
   iv_infusion: { code: 'iv_infusion', category: 'nursing', name_en: 'IV antibiotic / infusion therapy', name_ar: 'علاج وريدي (مضاد حيوي / محاليل)', price_egp: 500, riskLevel: 'high' },
   drain_removal: { code: 'drain_removal', category: 'nursing', name_en: 'Surgical drain removal', name_ar: 'إزالة درنقة جراحية', price_egp: 500, riskLevel: 'high' },
   blood_draw: { code: 'blood_draw', category: 'nursing', name_en: 'Blood draw (phlebotomy)', name_ar: 'سحب عينة دم', price_egp: 450, riskLevel: 'standard' },
-  injection: { code: 'injection', category: 'nursing', name_en: 'IM / IV injection', name_ar: 'حقن عضلي / وريدي', price_egp: 450, riskLevel: 'standard' },
+  // v2.1.16 (audit B4, 10 Dec 2026) — HIGH risk + doctor order: this
+  // service covers IV injection, and any IV administration needs a
+  // written doctor order; assistants can no longer accept it.
+  injection: { code: 'injection', category: 'nursing', name_en: 'IM / IV injection', name_ar: 'حقن عضلي / وريدي', price_egp: 450, riskLevel: 'high', requiresDoctorOrder: true },
   vitals_check: { code: 'vitals_check', category: 'nursing', name_en: 'Vital signs check', name_ar: 'قياس العلامات الحيوية', price_egp: 450, riskLevel: 'standard' },
   // v2.1.14 — launch price list (owner decision 29 Nov 2026, rounded;
   // SUPERSEDES the item-6 price 535, computed at 15%): 300 -> 600.
@@ -107,7 +122,9 @@ const SERVICES = {
   elderly_shift_bedridden: { code: 'elderly_shift_bedridden', category: 'nursing', name_en: 'Elderly care — 12h shift (bedridden patient)', name_ar: 'رعاية مسنين — شيفت 12 ساعة (حالة قعيدة / طريحة فراش)', price_egp: 850, riskLevel: 'standard' },
   // --- v2.1.1 — new nursing services (owner-approved 26 Nov 2026) -----
   enema: { code: 'enema', category: 'nursing', name_en: 'Enema', name_ar: 'حقنة شرجية', price_egp: 500, riskLevel: 'standard' },
-  allergy_test: { code: 'allergy_test', category: 'nursing', name_en: 'Allergy test', name_ar: 'اختبار حساسية', price_egp: 450, riskLevel: 'standard' },
+  // v2.1.16 (audit B4, 10 Dec 2026) — HIGH risk + doctor order
+  // (acceptance gate only; the warning text is Step 7 / A11).
+  allergy_test: { code: 'allergy_test', category: 'nursing', name_en: 'Allergy test', name_ar: 'اختبار حساسية', price_egp: 450, riskLevel: 'high', requiresDoctorOrder: true },
   // Iron IV infusion: HIGH risk (owner decision 26 Nov 2026) — doctor's
   // order required, verified nurse only, safety checklist.
   iron_infusion: { code: 'iron_infusion', category: 'nursing', name_en: 'Iron IV infusion', name_ar: 'حديد وريدي', price_egp: 500, riskLevel: 'high', requiresDoctorOrder: true },
@@ -121,12 +138,14 @@ const SERVICES = {
   // --- v2.1.11 — ONE physiotherapy session (owner decision 27 Nov 2026) --
   // All physio sessions are now a single service only: «جلسة علاج طبيعي»,
   // flat 450 EGP — not less. The 8 separate services (350/400 EGP) are
-  // gone; the session covers all of them — the includes note below the
-  // name says what it covers, per the specialist's assessment of the
-  // patient's condition. Visible ONLY to providerType 'physio' on the radar.
+  // gone; the session covers the listed items — the includes note below
+  // the name says what ONE session contains, per the specialist's
+  // assessment of the patient's condition; post-stroke rehabilitation
+  // needs a treatment plan from the treating doctor. Visible ONLY to
+  // providerType 'physio' on the radar.
   physio_session: { code: 'physio_session', category: 'physio', name_en: 'Physiotherapy session', name_ar: 'جلسة علاج طبيعي', price_egp: 600, riskLevel: 'standard',
-    includes_ar: 'تشمل الجلسة: تأهيل حركي عام، تأهيل ما بعد الجلطة، تمارين ما بعد الكسور والعمليات، علاج طبيعي للصدر، تمارين توازن ومشي، تدليك علاجي، تمارين شد وإطالة، تأهيل كبار السن — حسب حالة المريض وتقييم الأخصائي.',
-    includes_en: 'Includes: general mobility rehabilitation, post-stroke rehabilitation, post-fracture/post-surgery exercises, chest physiotherapy, balance & walking exercises, therapeutic massage, stretching exercises, elderly rehabilitation — as needed for the patient’s condition, per the specialist’s assessment.' },
+    includes_ar: 'تشمل الجلسة الواحدة: تأهيل حركي عام، تمارين ما بعد الكسور والعمليات، علاج طبيعي للصدر، تمارين توازن ومشي، تدليك علاجي، تمارين شد وإطالة، تأهيل كبار السن — حسب حالة المريض وتقييم الأخصائي؛ تأهيل ما بعد الجلطة يتطلب خطة علاجية من الطبيب المعالج.',
+    includes_en: 'One session includes: general mobility rehabilitation, post-fracture/post-surgery exercises, chest physiotherapy, balance & walking exercises, therapeutic massage, stretching exercises, elderly rehabilitation — as needed for the patient’s condition, per the specialist’s assessment; post-stroke rehabilitation requires a treatment plan from the treating doctor.' },
   // NOTE (superseded v2.1.11): the 8 separate physio services (physio_*,
   // 350/400 EGP, v2.1.1) were unified into the single physio_session
   // above by owner decision 27 Nov 2026 — old codes are no longer valid
@@ -164,8 +183,9 @@ const LAUNCH_OFFER_REFERENCE = { shift12: 850, shift24: 1150 };
 // $1,030/$1,720 (€950/€1,580).
 // The distance fee is INCLUDED inside El Quseir. The normal tier
 // commission (Starter 15% / Pro 12% / Elite 8%) applies to the final
-// quoted package price. The full month is paid upfront into escrow and
-// the nurse is paid WEEKLY at Thursday settlement for completed days.
+// quoted package price. The full month is paid upfront (cash at the first
+// visit or InstaPay — no money is held in the app; the ledger records it)
+// and the nurse is paid WEEKLY at Thursday settlement for completed days.
 // The 4 extra days are NOT included by default: (a) a substitute nurse
 // covers them at the normal daily rate, or (b) the main nurse works them
 // as overtime at +25% premium — the premium is waived during the launch
@@ -211,7 +231,7 @@ const MONTHLY_PACKAGES = {
 // for three of them — the owner's explicit 735 / 1,265 / 1,580 are used
 // as given). Daily EUR rates are daily USD × 48/52 rounded to the
 // nearest whole euro. Originals = 26 × daily rate, as for local
-// packages. Same quote flow, same escrow, same extra-days logic.
+// packages. Same quote flow, same settlement ledger, same extra-days logic.
 const TOURIST_PACKAGES = {
   package_tourist_assistant_12: { code: 'package_tourist_assistant_12', kind: 'tourist', level: 'assistant', shiftType: '12h', shiftHours: 12, dailyRateUsd: 25, dailyRateEur: 23, days: PACKAGE_DAYS, category: 'nursing', name_en: 'Tourist package — nursing assistant, 12-hour shifts (26 days)', name_ar: 'باقة سياحية — مساعد تمريض، شيفت 12 ساعة (26 يومًا)', priceUsd: 575, originalUsd: 650, priceEur: 530, originalEur: 598 },
   package_tourist_assistant_24: { code: 'package_tourist_assistant_24', kind: 'tourist', level: 'assistant', shiftType: '24h', shiftHours: 24, dailyRateUsd: 45, dailyRateEur: 42, days: PACKAGE_DAYS, category: 'nursing', name_en: 'Tourist package — nursing assistant, 24-hour resident care (26 days)', name_ar: 'باقة سياحية — مساعد تمريض، شيفت 24 ساعة / مقيم (26 يومًا)', priceUsd: 1030, originalUsd: 1170, priceEur: 950, originalEur: 1092 },
@@ -303,7 +323,7 @@ const PACKAGE_NEEDS = [
 // (HIGH_RISK_CHECKLIST) before finishing the visit. The owner stresses
 // these need professionalism — the gates are server-side, and the app
 // must show the requirements clearly to the patient at booking time.
-const HIGH_RISK_SERVICES = ['catheter_insert', 'catheter_remove', 'catheter_flush', 'ryle_insert', 'drain_removal', 'npwt', 'trach_care', 'iv_infusion', 'cvp_dressing', 'iron_infusion'];
+const HIGH_RISK_SERVICES = ['catheter_insert', 'catheter_remove', 'catheter_flush', 'ryle_insert', 'drain_removal', 'npwt', 'trach_care', 'iv_infusion', 'cvp_dressing', 'iron_infusion', 'tourist_iv']; // v2.1.16 (audit A12): tourist IV fluids are high-risk too — see TOURIST_SERVICES.tourist_iv.
 function isHighRiskService(serviceCode) {
   if (!serviceCode) return false;
   if (HIGH_RISK_SERVICES.includes(serviceCode)) return true;
@@ -317,12 +337,30 @@ const MIN_SERVICE_PRICE_EGP = 250;
 // Services a nursing assistant may NEVER accept, even at standard risk
 // (owner safety rule 27 Nov 2026 — cannula insertion needs a qualified
 // nurse/technician). Enforced in routes.js (radar filter + accept gate).
-const NURSE_ONLY_SERVICES = ['cannula_iv'];
+// v2.1.16 (audit B4/A12, 10 Dec 2026): cannula-only and tourist IV
+// fluids join the list — an assistant may never accept either.
+const NURSE_ONLY_SERVICES = ['cannula_iv', 'cannula', 'tourist_iv'];
 function isNurseOnlyService(serviceCode) {
   if (!serviceCode) return false;
   if (NURSE_ONLY_SERVICES.includes(serviceCode)) return true;
   return !!(SERVICES[serviceCode] && SERVICES[serviceCode].nurseOnly === true);
 }
+// v2.1.16 (audit A1/A12, 10 Dec 2026) — services ONLY a doctor may
+// accept (GP / specialist / video / tourist doctor visit). Enforced in
+// routes.js (radar filter + accept gate), like the physio category gate.
+const DOCTOR_ONLY_SERVICES = ['gp', 'specialist', 'video', 'tourist_doctor'];
+function isDoctorOnlyService(serviceCode) {
+  if (!serviceCode) return false;
+  return DOCTOR_ONLY_SERVICES.includes(serviceCode);
+}
+// v2.1.16 (audit A10, 10 Dec 2026) — doctor specialties: the ONLY
+// values a doctor registration may carry. The doctor-join form offers
+// this list (no free text), registration rejects anything else, and the
+// admin confirms the specialty at verification time. The values are the
+// Arabic labels the form and the existing doctor tests already use
+// ('طب عام' first — the GP default). This list is NOT a registry
+// check: it only constrains the value to a real specialty name.
+const DOCTOR_SPECIALTIES = ['طب عام', 'باطنة', 'قلب', 'أطفال', 'جراحة', 'عظام', 'جلدية', 'عيون', 'أنف وأذن وحنجرة', 'نساء وتوليد', 'طب نفسي', 'مخ وأعصاب', 'مسالك بولية', 'أشعة', 'تخدير', 'طوارئ', 'طب أسرة'];
 // In-app safety checklist the provider completes before finishing a
 // high-risk visit (all four must be true at complete-provider time).
 const HIGH_RISK_CHECKLIST = ['orderSeen', 'sterileTechnique', 'identityConfirmed', 'complicationCheck'];
@@ -333,10 +371,97 @@ const HIGH_RISK_CHECKLIST_LABELS = {
   complicationCheck: 'Checked for complications / bleeding before leaving',
 };
 
+// v2.1.16 (audit B1, 10 Dec 2026, step 3) — service-specific risk texts
+// shown to the patient BEFORE the high-risk consent checkbox, and stored
+// with the consent as { given, at, textVersion, textHash, risksShown }.
+// textVersion tracks the Terms version (TERMS_VERSION '1.1'); textHash is
+// the first 16 hex chars of sha256 of the BINDING Arabic text, so the
+// server can reject consent given against any other wording. The Arabic
+// text is binding; the English is a translation of the same risks.
+// 'package' covers monthly packages whose needs include a catheter or IV
+// fluids/medication (or specialist level): the risks of both.
+const HIGH_RISK_CONSENT_VERSION = '1.1';
+const HIGH_RISK_RISKS = {
+  catheter_insert: {
+    ar: 'قد يسبب تركيب القسطرة البولية ألمًا أو نزيفًا أو التهابًا في المسالك البولية، أو إصابةً في مجرى البول؛ يُجرى بأمر طبي مكتوب فقط وبأسلوب معقَّم، ويجب إبلاغ مقدِّم الرعاية فورًا عند أيِّ ألم شديد أو نزيف أو حمَّى.',
+    en: 'Inserting a urinary catheter can cause pain, bleeding, a urinary tract infection, or injury to the urethra; it is done only under a written doctor\u2019s order and with sterile technique \u2014 tell the provider immediately about any severe pain, bleeding, or fever.',
+  },
+  catheter_remove: {
+    ar: 'قد تسبب إزالة القسطرة البولية ألمًا أو نزيفًا أو صعوبةً في التبوُّل بعد الإزالة؛ تُجرى بأمر طبي مكتوب فقط، ويجب إبلاغ مقدِّم الرعاية فورًا عند أيِّ نزيف مستمر أو احتباس في البول أو حمَّى.',
+    en: 'Removing a urinary catheter can cause pain, bleeding, or difficulty urinating afterwards; it is done only under a written doctor\u2019s order \u2014 tell the provider immediately about any persistent bleeding, inability to urinate, or fever.',
+  },
+  catheter_flush: {
+    ar: 'قد يسبب تسليك القسطرة أو غسلها ألمًا أو نزيفًا أو التهابًا في المسالك البولية؛ يُجرى بأمر طبي مكتوب فقط وبأسلوب معقَّم، ويجب إبلاغ مقدِّم الرعاية فورًا عند أيِّ ألم شديد أو نزيف أو حمَّى.',
+    en: 'Unblocking or flushing a catheter can cause pain, bleeding, or a urinary tract infection; it is done only under a written doctor\u2019s order and with sterile technique \u2014 tell the provider immediately about any severe pain, bleeding, or fever.',
+  },
+  ryle_insert: {
+    ar: 'قد يسبب تركيب أنبوب رايل ألمًا أو نزيفًا من الأنف أو الحلق، أو غثيانًا وقيئًا، أو دخول الأنبوب في مجرى التنفُّس؛ يُجرى بأمر طبي مكتوب فقط، ويجب إبلاغ مقدِّم الرعاية فورًا عند أيِّ ضيق تنفُّس أو سعال شديد أو نزيف.',
+    en: 'Inserting a Ryle tube can cause pain or bleeding from the nose or throat, nausea and vomiting, or the tube entering the airway; it is done only under a written doctor\u2019s order \u2014 tell the provider immediately about any breathlessness, severe coughing, or bleeding.',
+  },
+  drain_removal: {
+    ar: 'قد تسبب إزالة الدرنقة الجراحية ألمًا أو نزيفًا أو تسرُّبًا من موضع الجرح أو التهابًا؛ تُجرى بأمر طبي مكتوب فقط وبأسلوب معقَّم، ويجب إبلاغ مقدِّم الرعاية فورًا عند أيِّ نزيف مستمر أو تورُّم أو حمَّى.',
+    en: 'Removing a surgical drain can cause pain, bleeding, leakage from the wound, or infection; it is done only under a written doctor\u2019s order and with sterile technique \u2014 tell the provider immediately about any persistent bleeding, swelling, or fever.',
+  },
+  npwt: {
+    ar: 'قد يسبب غيار الفاكيوم (NPWT) ألمًا أو نزيفًا من الجرح أو التهابًا، أو تلفًا في الأنسجة المحيطة بالجرح؛ يُجرى بأمر طبي مكتوب فقط وبجهاز فاكيوم حقيقي بضغط سلبي، ويجب إبلاغ مقدِّم الرعاية فورًا عند أيِّ نزيف أو ألم شديد أو رائحة كريهة من الجرح.',
+    en: 'An NPWT (vacuum) dressing can cause pain, bleeding from the wound, infection, or damage to the tissue around the wound; it is done only under a written doctor\u2019s order and with a real vacuum device using true negative pressure \u2014 tell the provider immediately about any bleeding, severe pain, or foul smell from the wound.',
+  },
+  trach_care: {
+    ar: 'قد تسبب العناية بفتحة القصبة الهوائية انسدادًا في مجرى الهواء أو نزيفًا أو التهابًا؛ تُجرى بأمر طبي مكتوب فقط وبأسلوب معقَّم، ويجب إبلاغ مقدِّم الرعاية فورًا عند أيِّ ضيق تنفُّس أو تغيُّر في لون الجلد أو نزيف.',
+    en: 'Tracheostomy care can cause airway blockage, bleeding, or infection; it is done only under a written doctor\u2019s order and with sterile technique \u2014 tell the provider immediately about any breathlessness, change in skin colour, or bleeding.',
+  },
+  iv_infusion: {
+    ar: 'المخاطر المحتملة تشمل ردَّ فعلٍ تحسُّسيًّا شديدًا (صدمة تحسُّسية) قد يهدِّد الحياة؛ يُجرى الإجراء بوجود أدوات طوارئ، ويجب إبلاغ مقدِّم الرعاية فورًا عن أيِّ ضيق تنفُّس أو طفح أو دوخة.',
+    en: 'Possible risks include a severe allergic reaction (anaphylaxis) that can be life-threatening; the procedure is performed with emergency equipment present \u2014 tell the provider immediately about any breathlessness, rash, or dizziness.',
+  },
+  cvp_dressing: {
+    ar: 'قد يسبب غيار قسطرة CVP التهابًا أو نزيفًا أو تسرُّبًا حول القسطرة، أو تحرُّكَ القسطرة من موضعها؛ يُجرى بأمر طبي مكتوب فقط وبأسلوب معقَّم، ويجب إبلاغ مقدِّم الرعاية فورًا عند أيِّ ألم أو تورُّم أو حمَّى.',
+    en: 'A CVP central-line dressing can cause infection, bleeding, leakage around the line, or the line moving out of place; it is done only under a written doctor\u2019s order and with sterile technique \u2014 tell the provider immediately about any pain, swelling, or fever.',
+  },
+  iron_infusion: {
+    ar: 'المخاطر المحتملة تشمل ردَّ فعلٍ تحسُّسيًّا شديدًا (صدمة تحسُّسية) قد يهدِّد الحياة؛ يُجرى الإجراء بوجود أدوات طوارئ، ويجب إبلاغ مقدِّم الرعاية فورًا عن أيِّ ضيق تنفُّس أو طفح أو دوخة.',
+    en: 'Possible risks include a severe allergic reaction (anaphylaxis) that can be life-threatening; the procedure is performed with emergency equipment present \u2014 tell the provider immediately about any breathlessness, rash, or dizziness.',
+  },
+  tourist_iv: {
+    ar: 'قد تسبب المحاليل الوريدية ردَّ فعلٍ تحسُّسيًّا شديدًا (صدمة تحسُّسية) قد يهدِّد الحياة، أو ألمًا أو تورُّمًا في موضع الكانيولا؛ تُعطى بأمر طبي مكتوب فقط وبوجود أدوات طوارئ، ويجب إبلاغ مقدِّم الرعاية فورًا عن أيِّ ضيق تنفُّس أو طفح أو دوخة.',
+    en: 'IV fluids can cause a severe allergic reaction (anaphylaxis) that can be life-threatening, or pain or swelling where the cannula is placed; they are given only under a written doctor\u2019s order and with emergency equipment present \u2014 tell the provider immediately about any breathlessness, rash, or dizziness.',
+  },
+  injection: {
+    ar: 'قد تسبب الحقنة الوريدية ردَّ فعلٍ تحسُّسيًّا شديدًا (صدمة تحسُّسية) قد يهدِّد الحياة، إضافةً إلى ألم أو تورُّم أو التهاب في موضع الحقن؛ تُعطى بأمر طبي مكتوب فقط وبوجود أدوات طوارئ، ويجب إبلاغ مقدِّم الرعاية فورًا عن أيِّ ضيق تنفُّس أو طفح أو دوخة.',
+    en: 'An IV injection can cause a severe allergic reaction (anaphylaxis) that can be life-threatening, as well as pain, swelling, or inflammation at the injection site; it is given only under a written doctor\u2019s order and with emergency equipment present \u2014 tell the provider immediately about any breathlessness, rash, or dizziness.',
+  },
+  allergy_test: {
+    ar: 'قد يسبب اختبار الحساسية ردَّ فعلٍ تحسُّسيًّا شديدًا (صدمة تحسُّسية) قد يهدِّد الحياة؛ يُجرى بأمر طبي مكتوب فقط وبوجود أدوات طوارئ، ويجب إبلاغ مقدِّم الرعاية فورًا عن أيِّ ضيق تنفُّس أو طفح أو دوخة أو تورُّم.',
+    en: 'An allergy test can cause a severe allergic reaction (anaphylaxis) that can be life-threatening; it is done only under a written doctor\u2019s order and with emergency equipment present \u2014 tell the provider immediately about any breathlessness, rash, dizziness, or swelling.',
+  },
+  postop: {
+    ar: 'قد تشمل رعاية ما بعد العمليات مضاعفات مثل النزيف أو التهاب الجرح أو فتح الغرز أو صعوبة الحركة؛ تُقدَّم بناءً على أمر خروج أو تحويل مكتوب من الجرّاح المعالج، ويجب إبلاغ مقدِّم الرعاية فورًا عند أيِّ نزيف أو ألم شديد أو حمَّى أو ضيق تنفُّس.',
+    en: 'Post-operative care can involve complications such as bleeding, wound infection, opened stitches, or difficulty moving; it is provided under a written discharge or transfer order from the treating surgeon \u2014 tell the provider immediately about any bleeding, severe pain, fever, or breathlessness.',
+  },
+  package: {
+    ar: 'قد تشمل الرعاية في هذه الباقة تركيب قسطرة بولية أو إعطاء محاليل وأدوية وريدية؛ وقد تسبب القسطرة ألمًا أو نزيفًا أو التهابًا في المسالك البولية، وقد تسبب الأدوية الوريدية ردَّ فعلٍ تحسُّسيًّا شديدًا (صدمة تحسُّسية) قد يهدِّد الحياة؛ تُجرى هذه الإجراءات بأمر طبي مكتوب فقط وبأسلوب معقَّم وبوجود أدوات طوارئ، ويجب إبلاغ مقدِّم الرعاية فورًا عن أيِّ ضيق تنفُّس أو طفح أو دوخة أو نزيف أو حمَّى.',
+    en: 'Care in this package may include urinary catheter insertion or IV fluids and medicines; a catheter can cause pain, bleeding, or a urinary tract infection, and IV medicines can cause a severe allergic reaction (anaphylaxis) that can be life-threatening; these procedures are done only under a written doctor\u2019s order, with sterile technique and emergency equipment present \u2014 tell the provider immediately about any breathlessness, rash, dizziness, bleeding, or fever.',
+  },
+};
+function riskTextFor(serviceCode) {
+  const r = HIGH_RISK_RISKS[serviceCode];
+  return r ? { ar: r.ar, en: r.en } : null;
+}
+function riskTextHash(serviceCode) {
+  const r = HIGH_RISK_RISKS[serviceCode];
+  if (!r) return null;
+  return crypto.createHash('sha256').update(r.ar, 'utf8').digest('hex').slice(0, 16);
+}
+
 // Tourist services (hotel / foreign-currency). Urgent adds +$20 / +€15.
 const TOURIST_SERVICES = {
   tourist_doctor: { code: 'tourist_doctor', name_en: 'Doctor visit to hotel room', name_ar: 'زيارة طبيب لغرفة الفندق', usd: 55, eur: 50 },
-  tourist_iv: { code: 'tourist_iv', name_en: 'IV fluids / rehydration', name_ar: 'محاليل وريدية (إرواء)', usd: 75, eur: 65, riskLevel: 'standard' }, // v2.1.1 — explicitly STANDARD risk (owner decision 26 Nov 2026: tourist IV is NOT high-risk; only for language-qualified providers)
+  // v2.1.16 (audit A12, 10 Dec 2026) — HIGH risk: IV fluids need a
+  // written doctor order + explicit patient consent, and only a verified
+  // nurse (or doctor) may accept. This supersedes the v2.1.1 standard-risk
+  // decision (owner decision 26 Nov 2026); language-qualified providers
+  // only, as before.
+  tourist_iv: { code: 'tourist_iv', name_en: 'IV fluids / rehydration', name_ar: 'محاليل وريدية (إرواء)', usd: 75, eur: 65, riskLevel: 'high', requiresDoctorOrder: true },
   tourist_dressing: { code: 'tourist_dressing', name_en: 'Wound dressing at hotel', name_ar: 'غيار جرح بالفندق', usd: 35, eur: 30 },
   tourist_nurse: { code: 'tourist_nurse', name_en: 'Nurse visit', name_ar: 'زيارة ممرض', usd: 30, eur: 25 },
 };
@@ -480,16 +605,24 @@ const VOUCHER_MIN_BOOKING_EGP = 300;
 const VOUCHER_VALID_DAYS = 60;
 const VOUCHER_EVERY_N_VISITS = 4;
 
-// v2.1.14 — provider bag (owner decision 29 Nov 2026): the app sells
-// the 10-visit bag to the provider for 3,150 EGP, repaid from Thursday
-// settlements: 250 EGP/week for 12 weeks + 150 EGP in week 13. The bag
-// stays APP property until fully paid; if the provider leaves before
-// payoff they return the bag or the remainder is deducted from their
-// final settlement (see bag helpers in routes.js).
-const BAG_PRICE_EGP = 3150;
+// v2.1.14 — provider bag (owner decision 29 Nov 2026; price updated to
+// 4,000 EGP by owner decision 2 Dec 2026): the app sells the 10-visit
+// bag to the provider for 4,000 EGP, repaid from Thursday settlements:
+// 250 EGP/week for 16 weeks (16 × 250 = 4,000 exactly). The bag stays
+// APP property until fully paid; if the provider leaves before payoff
+// they return the bag or the remainder is deducted from their final
+// settlement (see bag helpers in routes.js).
+const BAG_PRICE_EGP = 4000;
 const BAG_WEEKLY_INSTALLMENT_EGP = 250;
-const BAG_FINAL_WEEK_EGP = 150;
-const BAG_INSTALLMENT_WEEKS = 12;
+// v2.1.16: with 16 × 250 = 4,000 the final week is the 16th week at the
+// normal 250 EGP — there is no smaller tail payment any more. The
+// final-week branch in bagNextAmount (routes.js) is therefore reached
+// only when the bag is already fully paid (paid >= 4,000 ⇒ remaining
+// 0), and Math.min(remaining, …) guards it to 0; the value stays 250 so
+// the deduction can never exceed one weekly installment even if an old
+// bag record ever carried inconsistent figures.
+const BAG_FINAL_WEEK_EGP = 250;
+const BAG_INSTALLMENT_WEEKS = 16;
 
 // v2.1.14 — first-visit discount + referral credit (owner-approved
 // 29 Nov 2026). BOTH are app-funded; the provider is ALWAYS paid on
@@ -560,9 +693,11 @@ function servicePriceEgp(serviceCode, opts = {}) {
 // All 30 El Quseir properties from HOTELS-QUSEIR.md (24 Nov 2026).
 // distance_km = midpoint of the published range; reference point = central
 // El Quseir / Quseir Fort. rooms=null means "not published".
-// contract_status: 'contracted' only for Mövenpick + Swissôtel (ex Radisson Blu).
+// contract_status: 'listed' for every hotel — Mövenpick + Swissôtel are
+// the first TARGETS for a contract, not signed yet (audit A13, 10 Dec
+// 2026); set to 'contracted' only once a contract is actually signed.
 const HOTELS = [
-  { id: 'h01', name_en: 'Swissôtel Resort El Quseir', name_ar: 'سويس أوتيل القصير', zone: 'north', distance_km: 4, stars: 5, rooms: 250, contract_status: 'contracted', note: 'Formerly Radisson Blu — same property, do not double-count.' },
+  { id: 'h01', name_en: 'Swissôtel Resort El Quseir', name_ar: 'سويس أوتيل القصير', zone: 'north', distance_km: 4, stars: 5, rooms: 250, contract_status: 'listed', note: 'Formerly Radisson Blu — same property, do not double-count.' },
   { id: 'h02', name_en: 'Flamenco Beach & Resort', name_ar: 'فلامنكو بيتش آند ريزورت', zone: 'north', distance_km: 8, stars: 4, rooms: 295, contract_status: 'listed' },
   { id: 'h03', name_en: 'Silver Beach Boutique Hotel', name_ar: 'سيلفر بيتش بوتيك', zone: 'north', distance_km: 7, stars: 3, rooms: null, contract_status: 'listed' },
   { id: 'h04', name_en: 'Roots Red Sea', name_ar: 'روتس البحر الأحمر', zone: 'north', distance_km: 14, stars: null, rooms: 31, contract_status: 'listed', note: 'Eco dive resort, 31 units.' },
@@ -571,7 +706,7 @@ const HOTELS = [
   { id: 'h07', name_en: 'Fanadir Holiday Resort', name_ar: 'فناذير هوليداي ريزورت', zone: 'centre', distance_km: 1.5, stars: null, rooms: null, contract_status: 'listed', note: 'Family bungalows, Al Gomhouria St.' },
   { id: 'h08', name_en: 'Sea Hug Resort', name_ar: 'سي هج ريزورت', zone: 'centre', distance_km: 1.5, stars: null, rooms: null, contract_status: 'listed' },
   { id: 'h09', name_en: 'Dolphin Continental Hotel', name_ar: 'دولفين كونتيننتال', zone: 'south', distance_km: 9.5, stars: 3, rooms: null, contract_status: 'listed', note: 'El Awina, 9–10 km south.' },
-  { id: 'h10', name_en: 'Mövenpick Resort El Quseir', name_ar: 'موفنبيك القصير', zone: 'south', distance_km: 6, stars: 5, rooms: 250, contract_status: 'contracted', note: 'Old Quseir Bay.' },
+  { id: 'h10', name_en: 'Mövenpick Resort El Quseir', name_ar: 'موفنبيك القصير', zone: 'south', distance_km: 6, stars: 5, rooms: 250, contract_status: 'listed', note: 'Old Quseir Bay.' },
   { id: 'h11', name_en: 'Rohanou Beach Resort & Ecolodge', name_ar: 'روهانو بيتش ريزورت', zone: 'south', distance_km: 10, stars: 4, rooms: 78, contract_status: 'listed' },
   { id: 'h12', name_en: 'Lazuli Hotel Marsa Alam', name_ar: 'لازولي مرسى علم', zone: 'south', distance_km: 15, stars: 5, rooms: 265, contract_status: 'listed' },
   { id: 'h13', name_en: 'Onatti Beach Resort', name_ar: 'أوناتي بيتش ريزورت', zone: 'south', distance_km: 16.5, stars: 4, rooms: 204, contract_status: 'listed' },
@@ -589,7 +724,7 @@ const HOTELS = [
   { id: 'h25', name_en: 'Cleopatra Signature Resort Marsa Alam', name_ar: 'كليوباترا سيجنتشر', zone: 'south', distance_km: 43, stars: null, rooms: null, contract_status: 'listed', note: 'New hotel, 43 km — special contract only.' },
   { id: 'h26', name_en: 'Three Corners Sea Beach Resort', name_ar: 'ثري كورنرز سي بيتش', zone: 'south', distance_km: 62.5, stars: 4, rooms: 372, contract_status: 'listed', note: 'Coraya Bay, 60–65 km — southern boundary, special contract only.' },
   { id: 'h27', name_en: 'Steigenberger Coraya Beach (Adults Only)', name_ar: 'شتيجنبرجر كورايا بيتش', zone: 'border', distance_km: 67, stars: 5, rooms: null, contract_status: 'listed', note: 'Outside daily range (>1 hour).' },
-  { id: 'h28', name_en: 'TUI MAGIC LIFE Kalawy', name_ar: 'توي ماجيك لايف كالاوي', zone: 'border', distance_km: 50, stars: 4, rooms: 537, contract_status: 'listed', note: 'Km 30 Safaga–Quseir road, 50 km north — too far for VIP 20–30 min promise.' },
+  { id: 'h28', name_en: 'TUI MAGIC LIFE Kalawy', name_ar: 'توي ماجيك لايف كالاوي', zone: 'border', distance_km: 50, stars: 4, rooms: 537, contract_status: 'listed', note: 'Km 30 Safaga–Quseir road, 50 km north — too far for VIP priority assignment.' },
   { id: 'h29', name_en: 'Coral Sun Beach', name_ar: 'كورال صن بيتش', zone: 'border', distance_km: 57.5, stars: null, rooms: null, contract_status: 'listed', note: 'Distance disputed between sources — needs field verification.' },
   { id: 'h30', name_en: 'SeaSoul Luxury Apartments / Sea View Apartments', name_ar: 'سي سول للشقق الفندقية', zone: 'centre', distance_km: 2, stars: null, rooms: null, contract_status: 'listed', note: 'Serviced apartments, not a conventional B2B hotel contract.' },
 ];
@@ -646,7 +781,7 @@ const ENGLISH_CHECK = [
 // version or registration / booking creation is rejected (400).
 const TERMS_VERSION = '1.1';
 const TERMS_UPDATED_AT = '2026-11-29';
-const TERMS_AR = `الشروط والأحكام — شفاء كير (الإصدار 1.0، 25 نوفمبر 2026)
+const TERMS_AR = `الشروط والأحكام — شفاء كير (الإصدار 1.1، 29 نوفمبر 2026)
 
 1) ما هو شفاء كير؟
 شفاء كير تطبيق مستقل للرعاية الطبية المنزلية في مدينة القصير، محافظة البحر الأحمر. يربط التطبيق بين المرضى (أو أسرهم) ومقدمي رعاية صحية موثّقين (ممرض، مساعد تمريض، طبيب) لزيارات منزلية وفندقية. عقد تقديم الخدمة الطبية يكون بين المريض ومقدم الخدمة مباشرة؛ وشفاء كير وسيط تقني يربط بينهما ويتقاضى عمولته فقط، ولا يقدّم الخدمة الطبية بنفسه. التطبيق ليس مستشفى ولا عيادة، ولا يغني عن الإسعاف أو الطوارئ: في أي حالة طارئة اتصل بالإسعاف 123 فورًا.
@@ -661,11 +796,13 @@ const TERMS_AR = `الشروط والأحكام — شفاء كير (الإصد�
 - جميع الحجوزات والدفع والتواصل تتم داخل التطبيق فقط.
 - يُمنع على مقدم الخدمة والعميل: تبادل أرقام الهواتف الشخصية، أو الاتفاق على زيارات أو أسعار خارج التطبيق، أو دفع أي مبلغ نقدًا خارج التطبيق، أو طلب مال إضافي من العميل.
 - التواصل داخل التطبيق فقط، ويُغلق بعد انتهاء الزيارة بـ 24 ساعة. أي رسالة تحوي رقم هاتف تُرفض تلقائيًا.
-- مخالفة هذا البند تعرّض المخالف للعقوبات المتدرجة (البند 10)، حتى الحظر النهائي ومصادرة المستحقات المعلقة.
+- مخالفة هذا البند تعرّض المخالف للعقوبات المتدرجة (البند 10)، حتى الحظر النهائي مع حجز المستحقات المعلقة لحين البتّ في الاعتراض.
 
-4) الأسعار والدفع المحفوظ
+4) الأسعار والدفع
 - الأسعار ثابتة ومعلنة في التطبيق، ولا مساومة عليها.
-- العميل يدفع عند الحجز، ويبقى المبلغ محفوظًا في التطبيق (Escrow) ولا يصل لمقدم الخدمة إلا بعد إتمام الخدمة وتأكيد العميل والتقييم، أو بعد ساعة من التأكيد بلا تقييم ولا شكوى. المبلغ يبقى محجوزًا لنافذة الشكوى (24 ساعة) قبل الصرف النهائي.
+- تدفع كاش لمقدم الرعاية عند الزيارة بإيصال — لا يوجد مبلغ محفوظ في التطبيق.
+- تحوّل عبر InstaPay إلى رقم الدفع المعلن، ويُحفظ إثبات التحويل في التطبيق؛ والصرف لمقدم الرعاية بعد إتمام الخدمة وتأكيدك.
+- الاسترداد: تم إلغاء الحجز. إن كنت دفعت عبر InstaPay، يُراجَع طلب الاسترداد خلال 3 أيام عمل ويُحوَّل المبلغ إلى نفس الرقم؛ حجز الكاش لا يستلزم استردادًا. الاسترداد تدفعه إدارة التطبيق يدويًا إلى نفس الرقم — لا يوجد تحويل آلي للاسترداد بعد.
 - طرق الدفع الحالية: كاش بإيصال عند الزيارة، أو InstaPay. الحساب البنكي والبوابات الإلكترونية قادمة لاحقًا.
 - رسوم المسافة: 0–6 كم بدون إضافة، 6–10 كم +100 جنيه، 10–20 كم +200، 20–35 كم +350، عند 35 كم +500، وأكثر من 35 كم تعاقد خاص فقط. إن وفّر العميل مواصلة ذهاب وعودة لمقدم الخدمة فلا رسم مسافة.
 - التسوية الأسبوعية كل يوم خميس: يُعرض دفتر حساب يوضح ما للتطبيق وما لمقدم الخدمة، وحتى لو تحصّل مقدم الخدمة كاش بيده يظهر عليه ما للتطبيق ويدفعه في التسوية.
@@ -677,9 +814,10 @@ const TERMS_AR = `الشروط والأحكام — شفاء كير (الإصد�
 - مخالفة الميثاق تعني تحذيرًا ثم إيقاف الحساب.
 
 6) الإلغاء والشكاوى والاسترداد
-- الإلغاء مسموح فقط خلال 15 دقيقة من إنشاء الحجز، وبعدها لا يمكن الإلغاء. الإلغاء المبكر يسترد المبلغ المحفوظ كاملًا.
+- الإلغاء مسموح في أي وقت ما دام الحجز غير مقبول بعد (قبل أن يقبل مقدم الرعاية). وبعد قبول مقدم الرعاية، الإلغاء مسموح خلال 15 دقيقة فقط من القبول، وبعدها لا يمكن الإلغاء. والباقات الشهرية لها قاعدة منفصلة (البند 12): تُلغى في أي وقت قبل اكتمالها — قبل البدء يُسترد المبلغ المدفوع كاملًا، وبعد البدء تُسترد الأيام المتبقية بسعر اليوم في الباقة.
+- الاسترداد: إن كنت دفعت عبر InstaPay، يُراجَع طلب الاسترداد خلال 3 أيام عمل ويُحوَّل المبلغ إلى نفس الرقم؛ حجز الكاش لا يستلزم استردادًا.
 - نافذة الشكوى 24 ساعة فقط بعد إتمام الخدمة. بعد مراجعة الإدارة، الشكوى المقبولة تسترد المبلغ كاملًا للعميل.
-- الشكوى المفتوحة توقف تحويل المبلغ لمقدم الخدمة حتى تحسمها الإدارة.
+- الشكوى المفتوحة توقف تحويل المبلغ لمقدم الخدمة حتى تحسمها الإدارة، وعلى الإدارة أن تحسم الشكوى خلال 72 ساعة من تقديمها؛ وإن تجاوزت الشكوى 72 ساعة دون قرار تُصعَّد تلقائيًا وتظهر للإدارة كشكوى متأخرة تحتاج قرارًا فوريًا.
 
 7) السلامة والخصوصية
 - لا يجوز تصوير المريض أو نشر صوره أو بياناته الصحية خارج التطبيق بأي شكل. صور الجروح تُستخدم داخل التقرير الطبي فقط وبموافقة المريض.
@@ -690,49 +828,65 @@ const TERMS_AR = `الشروط والأحكام — شفاء كير (الإصد�
 8) التقييم والدرجات
 - بعد كل زيارة يقيّم كل طرف الآخر. التقييم يؤثر على الدرجة والفئة (Starter / Pro / Elite) وأولوية الإسناد.
 - التقييم يسأل أيضًا: هل طلب مقدم الخدمة التعامل خارج التطبيق؟ الإجابة بنعم تُحال للإدارة فورًا وتوقف صرف مبلغ تلك الزيارة حتى المراجعة.
-- كل شهادة دورة موثّقة تضيف 5 نقاط تحقق (بحد أقصى 15) وتمنح شارة «مدرب معتمد».
+- كل شهادة دورة موثّقة تضيف 5 نقاط تحقق (بحد أقصى 15) وتمنح شارة «دورات موثّقة».
 
 9) مسؤولية التطبيق
-- شفاء كير وسيط تقني فقط: عقد الخدمة الطبية بين العميل ومقدم الخدمة مباشرة، والتطبيق لا يقدّم الخدمة الطبية بنفسه ولا يتحمل مسؤولية تقديمها؛ ويراجع المستندات والشهادات قدر المستطاع، لكن القرار الطبي النهائي لمقدم الخدمة المعالج.
+- شفاء كير وسيط تقني فقط: عقد الخدمة الطبية بين العميل ومقدم الخدمة مباشرة، والتطبيق لا يقدّم الخدمة الطبية بنفسه ولا يتحمل مسؤولية تقديمها؛ وتراجع الإدارة المستندات والشهادات المقدمة قبل تفعيل مقدم الخدمة، لكن القرار الطبي النهائي لمقدم الخدمة المعالج.
 - التطبيق غير مسؤول عن تأخر ناتج عن ظروف خارجة عن إرادته (طقس، طرق، إغلاقات).
 
 10) العقوبات المتدرجة
 - تحذير رسمي مسجّل على الحساب.
 - إيقاف مؤقت: يُغلق الرادار وقبول الطلبات والمحفظة حتى ترفع الإدارة الإيقاف.
-- حظر نهائي: إغلاق الحساب ومصادرة المستحقات المعلقة، عند تكرار المخالفة أو مخالفة جسيمة (تشارك بيانات مرضى، تزوير، تعامل خارج التطبيق، رفض رعاية بسبب جنسية أو دين أو مستوى مادي).
-- للمخالف حق الاعتراض بمراسلة الإدارة من داخل التطبيق قبل مرور 7 أيام من العقوبة.
+- حظر نهائي: إغلاق الحساب وحجز المستحقات المعلقة — لا تُصادَر — عند تكرار المخالفة أو مخالفة جسيمة (تشارك بيانات مرضى، تزوير، تعامل خارج التطبيق، رفض رعاية بسبب جنسية أو دين أو مستوى مادي). تُحجَز المستحقات لمدة 7 أيام من تاريخ الحظر، ثم يقرر الأدمن صرفها أو خصمها بقرار موثّق.
+- للمخالف حق الاعتراض بمراسلة الإدارة من داخل التطبيق قبل مرور 7 أيام من العقوبة؛ وإن قُبل الاعتراض صُرفت المستحقات المحجوزة، وإن لم يُقدَّم اعتراض خلال 7 أيام أو لم يُقبَل يقرر الأدمن صرفها أو خصمها، ويُبلَّغ المخالف بالقرار.
 
 11) تغيير الشروط
-- يجوز لشفاء كير تعديل هذه الشروط مع إشعار داخل التطبيق. استمرار استخدام التطبيق بعد التعديل يعني الموافقة عليه، ويُطلب منك تأكيد النسخة الجديدة قبل أي حجز أو تسجيل جديد.
+- يجوز لشفاء كير تعديل هذه الشروط مع إشعار داخل التطبيق. التعديلات الجوهرية لا تسري عليك إلا بعد قبولك النشط للنسخة الجديدة داخل التطبيق، ولن يُقبل منك أي حجز أو تسجيل جديد قبل تأكيدها؛ ولا يُعتد باستمرار الاستخدام وحده قبولًا للتعديلات الجوهرية.
 
 12) الباقات الشهرية
 - الباقة الشهرية = 26 يوم رعاية + 4 أيام إجازة للممرض (شهر العمل المصري: 26 يومًا + 4 أيام).
 - الأسعار المعروضة للباقات «تبدأ من» وليست ثابتة: السعر النهائي بعرض سعر مكتوب من الإدارة بعد تقييم الحالة (ما يعاني منه المريض، التشخيص، العلاج، والاحتياجات). يقدّم العميل طلب باقة بتفاصيل الحالة، وتحدد الإدارة السعر النهائي، ويراه العميل ويقبل أو يرفض.
 - سلم مستويات الرعاية: **مساعد تمريض** (رعاية أساسية: استحمام/إطعام/حركة/مرافقة/علامات حيوية) 12 ساعة 350 جنيه/يوم ← باقة 8,000 (بدل 9,100)، و24 ساعة 600 ← 13,700 (بدل 15,600)؛ **فني تمريض** (تمريض عادي: غيارات/حقن/كانيولا/قساطر) 12 ساعة 550 ← 12,600 (بدل 14,300)، و24 ساعة 950 ← 21,700 (بدل 24,700)؛ **أخصائي تمريض** (متقدم/معقد: NPWT وإجراءات عالية الخطورة) 12 ساعة 750 ← 18,400 (بدل 19,500)، و24 ساعة 1,250 ← 28,600 (بدل 32,500)؛ باقات المسنين 12 ساعة: متحرك 8,000 (بدل 9,100) و قعيد 12,600 (بدل 14,300) — وهذه الأسعار «تبدأ من» فقط: سعر باقة المسنين النهائي يعتمد على **علاج المسن وأدويته وحالته الصحية** إضافة إلى حركته والمستوى الذي يحتاجه، وتحدده الإدارة في عرض السعر المكتوب بعد تقييم الحالة. لذلك يلتقط نموذج طلب باقة المسنين العلاج/الأدوية والحالة الصحية صراحةً (إلزامي) إلى جانب الحركة والاحتياجات. تحدد الإدارة في عرض السعر المستوى الذي تستدعيه الحالة فعلًا، ولا يعمل أي مستوى فوق مؤهله أبدًا. شيفت اليوم الواحد (خارج الباقة) يبقى 12 ساعة 850 و24 ساعة 1,150 — اليوم المنفرد أغلى من اليوم داخل شهر مضمون.
-- أسعار الإطلاق (قائمة الأسعار المعتمدة عند الإطلاق، كلها مضاعفات 50 جنيهًا): شيفت اليوم الواحد 850 جنيهًا (12 ساعة) / 1,150 جنيهًا (24 ساعة)، والزيارة المنزلية القياسية 450 جنيهًا، وغيار الجرح 500 / 600 / 700 جنيه (جرح واحد / جرحان / 3 جروح)، وزيارة الطبيب العام 750 جنيهًا، وجلسة العلاج الطبيعي 600 جنيه، ورعاية ما بعد العمليات 800 جنيه (مرافقة كاملة من غرفة العمليات حتى المنزل). الأسعار تنخفض مع نمو حجم التطبيق حسب قائمة أسعار كل مرحلة المعلنة في التطبيق.
+- أسعار الإطلاق (قائمة الأسعار المعتمدة عند الإطلاق، كلها مضاعفات 50 جنيهًا): شيفت اليوم الواحد 850 جنيهًا (12 ساعة) / 1,150 جنيهًا (24 ساعة)، والزيارة المنزلية القياسية 450 جنيهًا، وغيار الجرح 500 / 600 / 700 جنيه (جرح واحد / جرحان / 3 جروح)، وزيارة الطبيب العام 750 جنيهًا، وجلسة العلاج الطبيعي 600 جنيه، ورعاية ما بعد العمليات 800 جنيه (مرافقة المريض من المستشفى إلى المنزل بعد خروجه، حسب ترتيب مسبق مع المستشفى). الأسعار تنخفض مع نمو حجم التطبيق حسب قائمة أسعار كل مرحلة المعلنة في التطبيق.
 - باقات إقامة السياح (بالدولار/يورو في اليوم، وباقة 26 يومًا «تبدأ من»): مساعد $25/$45 ← $575/$1,030 (€530/€950)؛ فني $35/$60 ← $800/$1,375 (€735/€1,265)؛ أخصائي $45/$75 ← $1,030/$1,720 (€950/€1,580) — (12 ساعة/24 ساعة).
 - الأيام الأربعة الإضافية غير مشمولة افتراضيًا، ويضيفها العميل باختياره: ممرض بديل بالسعر اليومي العادي للمستوى، أو الممرض الأساسي إضافي بعلاوة 25% (تُعفى العلاوة في شهر عرض الإطلاق).
 - رسم المسافة مضمّن في سعر الباقة داخل مدينة القصير.
-- الدفع: الشهر كامل مقدمًا في الإسكرو، ويُصرف للممرض أسبوعيًا كل يوم خميس عن الأيام المكتملة فقط. الأيام المكتملة والمصروفة أسبوعيًا لا تُسترد بعد صرفها.
-- الإلغاء: قبل بدء الباقة = استرداد كامل للمبلغ المدفوع؛ وبعد البدء = استرداد الأيام المتبقية بسعر اليوم في الباقة (سعر الباقة ÷ 26). والأيام الإضافية غير المنفَّذة تُسترد أيضًا.
+- الدفع: الشهر كامل مقدمًا — كاش عند أول زيارة بإيصال، أو عبر InstaPay إلى رقم الدفع المعلن — ويُصرف للممرض أسبوعيًا كل يوم خميس عن الأيام المكتملة فقط. الأيام المكتملة والمصروفة أسبوعيًا لا تُسترد بعد صرفها.
+- الإلغاء: قبل بدء الباقة = استرداد المبلغ المدفوع كاملًا إن دُفع عبر InstaPay (يُراجَع خلال 3 أيام عمل ويُحوَّل إلى نفس الرقم)؛ وحجز الكاش لا يستلزم استردادًا. وبعد البدء = استرداد الأيام المتبقية بسعر اليوم في الباقة (سعر الباقة ÷ 26) بنفس الطريقة. والأيام الإضافية غير المنفَّذة تُسترد أيضًا.
 - عمولة التطبيق على الباقات هي نفس النسب المعتادة (Starter 15%، Pro 12%، Elite 8%) من السعر النهائي للباقة.
+
+13) البيانات الصحية والخصوصية
+- يجمع التطبيق بياناتك الصحية اللازمة لتقديم الخدمة فقط: التشخيص والأدوية والملاحظات، والعلامات الحيوية، وصور الجروح (بموافقتك)، ورقمك القومي ورقم ترخيصك إن كنت مقدم خدمة، ورقم جواز سفر السائح لتحديد هويته في ملخص الزيارة وتقرير التأمين.
+- تُخزَّن بياناتك على خوادم خارج مصر (Railway)، وتُعالج لغرض تقديم الخدمة والدعم والتسوية فقط. لا تُباع بياناتك ولا تُشارك مع أي طرف ثالث إلا بما يقتضيه القانون.
+- يحتفظ التطبيق بسجلات الحجوزات والبيانات الطبية لمدة 5 سنوات من تاريخ الزيارة، ثم تُحذف.
+- يطّلع على بياناتك مقدم الرعاية المسند إليه حجزك، وإدارة التطبيق لأغراض الدعم والتسوية فقط.
+- لك الحق في طلب الاطلاع على بياناتك أو حذفها بمراسلة الإدارة من داخل التطبيق، وترد الإدارة على طلبك. وعند وقوع خرق لبياناتك تُخطرك الإدارة.
+- التفاصيل الكاملة في سياسة الخصوصية المرفقة بالتطبيق.
+
+14) القانون الحاكم والاستشارات المرئية والأهلية
+- يخضع استخدامك للتطبيق وهذه الشروط للقانون المصري، وتختص المحاكم المصرية بنظر أي نزاع ينشأ عنها.
+- استشارة الفيديو تعريفية فقط — ليست تشخيصًا نهائيًا، ولا بديلًا عن الفحص المباشر، ولا تصلح للطوارئ؛ اتصل بالإسعاف 123 في الحالات الطارئة.
+- الحجز يكون لبالغ، أو لوليّ أمر قاصر أو مريض فاقد الأهلية نيابةً عنه.
+- شفاء كير منصة وسيط تقني لا تحمل ترخيصًا طبيًا، ولا تقدّم الخدمة الطبية بنفسها؛ عقد تقديم الخدمة الطبية يكون بين المريض ومقدم الخدمة مباشرة.
 
 باستخدامك التطبيق فأنت تقر بأنك قرأت هذه الشروط والأحكام وفهمتها ووافقت عليها بالكامل.`;
 
-const TERMS_EN = `Terms & Conditions — Shifa Care (Version 1.0, 25 November 2026) — summary. The Arabic text is the binding version.
+const TERMS_EN = `Terms & Conditions — Shifa Care (Version 1.1, 29 November 2026) — summary. The Arabic text is the binding version.
 
 1) Shifa Care is an independent home-medical platform in El Quseir, Red Sea, connecting patients with verified providers (nurse, nursing assistant, doctor). The medical service contract is between the patient and the provider directly; Shifa Care is a technical intermediary that connects them and takes its commission only, and does not itself provide the medical service. It is not a hospital or clinic. In any emergency call the ambulance on 123 immediately.
 2) Register with a real Egyptian phone number and true data. Forged documents mean a permanent ban. Your professional category is set from your certificates with human review.
 3) No circumvention: all bookings, payments and communication happen inside the app only. Exchanging personal phone numbers, agreeing visits or prices outside the app, or taking cash outside the app is forbidden. In-app chat closes 24 hours after the visit; messages containing phone numbers are rejected automatically.
-4) Fixed published prices, no bargaining. Payment is held in escrow and released to the provider only after completion, patient confirmation and review (or one hour after confirmation with no review and no complaint), and stays held for the 24-hour complaint window before final payout. Weekly settlement every Thursday. App commission is volume-stepped (reversed: the more a provider develops, the lower their commission, and the bigger the app grows, the lower the commission): at launch Starter 30%, Pro 25%, Elite 20%, stepping down after two consecutive months above the threshold — 28/23/18 at 150–199 visits/month, 25/20/15 at 200–299, 20/17/13 at 300–399 — to 15/12/8 at 400+ visits/month, never stepping back up. Monthly packages always pay the fixed 15/12/8 from day one + monthly volume bonus: 500 EGP at 15 completed cases, 1,000 EGP at 30, 1,500 EGP at 60 (highest tier only), paid with the Thursday settlement. In promo months (max 2 per year, announced in advance) the commission may be reduced or set to 0%; cash volume bonuses pause in 0%-commission months while titles continue. Patient loyalty vouchers: after every 4 completed paid visits the patient automatically receives a 50 EGP voucher for the next visit (valid 60 days, minimum booking 300 EGP, one voucher per booking), fully funded by the app; the provider's share is always computed on the full pre-discount price.
+4) Fixed published prices, no bargaining. Cash: pay the provider in cash at the visit, with a receipt — no money is held in the app. InstaPay: transfer to the announced payment number; the transfer proof is stored in the app, and the provider is paid after the service is completed and you confirm. Refunds: if you cancel, and you paid via InstaPay, your refund request is reviewed within 3 working days and the amount is transferred to the same number; a cash booking needs no refund. Refunds are paid manually by the app administration to the same number — there is no automated refund transfer yet. Current payment methods: cash with a receipt at the visit, or InstaPay. A bank account and online payment gateways are coming later. Weekly settlement every Thursday. App commission is volume-stepped (reversed: the more a provider develops, the lower their commission, and the bigger the app grows, the lower the commission): at launch Starter 30%, Pro 25%, Elite 20%, stepping down after two consecutive months above the threshold — 28/23/18 at 150–199 visits/month, 25/20/15 at 200–299, 20/17/13 at 300–399 — to 15/12/8 at 400+ visits/month, never stepping back up. Monthly packages always pay the fixed 15/12/8 from day one + monthly volume bonus: 500 EGP at 15 completed cases, 1,000 EGP at 30, 1,500 EGP at 60 (highest tier only), paid with the Thursday settlement. In promo months (max 2 per year, announced in advance) the commission may be reduced or set to 0%; cash volume bonuses pause in 0%-commission months while titles continue. Patient loyalty vouchers: after every 4 completed paid visits the patient automatically receives a 50 EGP voucher for the next visit (valid 60 days, minimum booking 300 EGP, one voucher per booking), fully funded by the app; the provider's share is always computed on the full pre-discount price.
 5) Respect Charter: full respect both ways, no abuse or threats, keep appointments. Violations mean a warning, then suspension.
-6) Cancellation only within 15 minutes of booking creation (full refund). Complaint window: 24 hours after completion; an accepted complaint is refunded in full.
+6) Cancellation is allowed at any time while the booking is still unaccepted. Once a provider has accepted, cancellation is allowed only within 15 minutes of acceptance. Monthly packages follow their own rule (§12): they can be cancelled any time before completion — a full refund before the start, and a refund of the remaining days at the daily rate after the start. Refunds: if you paid via InstaPay, your refund request is reviewed within 3 working days and the amount is transferred to the same number; a cash booking needs no refund. Complaint window: 24 hours after completion; an accepted complaint is refunded in full. An open complaint pauses the provider's payout until the administration decides it, and the administration must decide within 72 hours of the complaint; a complaint open longer than 72 hours without a decision is escalated automatically and flagged to the administration as overdue.
 7) Safety and privacy: never photograph or share patient data outside the app. Infection control and vital-signs documentation are mandatory. In emergencies call 123. SOS button alerts admin during dangerous visits.
 8) Ratings affect tier and assignment priority. Reviews also ask whether the provider requested dealing outside the app — a "yes" goes to admin immediately and holds that visit's payout.
-9) Shifa Care is a technical intermediary only: the medical service contract is between the patient and the provider directly, and the app does not itself provide the medical service; the treating provider holds final clinical responsibility.
-10) Graduated penalties: recorded warning, temporary suspension (radar, acceptance and wallet closed), permanent ban with forfeiture of pending settlement for repeated or grave violations. You may appeal to admin within 7 days.
-11) Terms may change with in-app notice; continued use means acceptance, and you will be asked to confirm a new version before any new booking or registration.
-12) Monthly packages: a package = 26 days of care + 4 nurse days off (the Egyptian working month). Displayed package prices are indicative ("starting from") — the final price is a written admin quote after assessing the case (condition, diagnosis, treatment, needs); the patient submits a package request, admin sets the final price, and the patient accepts or declines. Care-level ladder: **nursing assistant** (basic care: bathing, feeding, movement, companionship, vitals) 12h 350 EGP/day → package 8,000 (instead of 9,100), 24h 600 → 13,700 (instead of 15,600); **nursing technician** (standard nursing: dressings, injections, cannula, catheters) 12h 550 → 12,600 (instead of 14,300), 24h 950 → 21,700 (instead of 24,700); **nursing specialist** (advanced/complex: NPWT and high-risk procedures) 12h 750 → 18,400 (instead of 19,500), 24h 1,250 → 28,600 (instead of 32,500); elderly 12h packages: mobile 8,000 (instead of 9,100), bedridden 12,600 (instead of 14,300) — these are "starting from" only: the final elderly package price depends on the **elderly person's treatment/medications and condition** in addition to mobility and the level needed, and the admin sets it in the written quote after assessing the case. The elderly package request form therefore captures treatment/medications and condition explicitly (required) alongside mobility and needs. The admin confirms the level the case actually needs in the quote, and no level ever works above its qualification. A single-day (non-package) shift stays 12h 850 / 24h 1,150 — a single day costs more than a day inside a guaranteed month. Launch prices (the approved launch price list, all multiples of 50 EGP): a single-day shift is 850 EGP (12h) / 1,150 EGP (24h), a standard home visit is 450 EGP, wound dressing is 500 / 600 / 700 EGP (1 / 2 / 3 wounds), a GP home visit is 750 EGP, a physiotherapy session is 600 EGP, and post-operative care is 800 EGP (full accompaniment from the operating room to home). Prices step down as app volume grows, per the published phase price list in the app. Tourist residence packages (per day in USD/EUR, 26-day package "starting from"): assistant $25/$45 → $575/$1,030 (€530/€950); technician $35/$60 → $800/$1,375 (€735/€1,265); specialist $45/$75 → $1,030/$1,720 (€950/€1,580) — (12h/24h). The 4 extra days are not included by default: a substitute nurse at the level's normal daily rate, or the main nurse as overtime at a +25% premium (premium waived in the launch-offer month). The distance fee is included inside El Quseir. Payment: the full month is paid upfront into escrow; the provider is paid weekly every Thursday for completed days only; completed days already settled are not refundable. Cancellation: before the package starts = full refund; after the start = refund of the remaining days at the package daily rate (package price ÷ 26); unworked extra days are refunded as well. The app commission on packages is the usual tier rate (Starter 15%, Pro 12%, Elite 8%) on the final package price.
+9) Shifa Care is a technical intermediary only: the medical service contract is between the patient and the provider directly, and the app does not itself provide the medical service. Admin reviews the documents and certificates submitted before activating any provider; the treating provider holds final clinical responsibility.
+10) Graduated penalties: recorded warning, temporary suspension (radar, acceptance and wallet closed), permanent ban with pending settlement HELD — never forfeited — for repeated or grave violations. Held settlement stays held for 7 days from the ban, during which you may appeal to admin from inside the app; if your appeal is upheld the held amount is released, otherwise the admin decides to release or deduct the held amount by a recorded decision and tells you the decision.
+11) Terms may change with in-app notice. Material changes apply to you only after you actively re-accept the new version inside the app, and no new booking or registration is accepted before you confirm it; continued use alone does not count as acceptance of a material change.
+12) Monthly packages: a package = 26 days of care + 4 nurse days off (the Egyptian working month). Displayed package prices are indicative ("starting from") — the final price is a written admin quote after assessing the case (condition, diagnosis, treatment, needs); the patient submits a package request, admin sets the final price, and the patient accepts or declines. Care-level ladder: **nursing assistant** (basic care: bathing, feeding, movement, companionship, vitals) 12h 350 EGP/day → package 8,000 (instead of 9,100), 24h 600 → 13,700 (instead of 15,600); **nursing technician** (standard nursing: dressings, injections, cannula, catheters) 12h 550 → 12,600 (instead of 14,300), 24h 950 → 21,700 (instead of 24,700); **nursing specialist** (advanced/complex: NPWT and high-risk procedures) 12h 750 → 18,400 (instead of 19,500), 24h 1,250 → 28,600 (instead of 32,500); elderly 12h packages: mobile 8,000 (instead of 9,100), bedridden 12,600 (instead of 14,300) — these are "starting from" only: the final elderly package price depends on the **elderly person's treatment/medications and condition** in addition to mobility and the level needed, and the admin sets it in the written quote after assessing the case. The elderly package request form therefore captures treatment/medications and condition explicitly (required) alongside mobility and needs. The admin confirms the level the case actually needs in the quote, and no level ever works above its qualification. A single-day (non-package) shift stays 12h 850 / 24h 1,150 — a single day costs more than a day inside a guaranteed month. Launch prices (the approved launch price list, all multiples of 50 EGP): a single-day shift is 850 EGP (12h) / 1,150 EGP (24h), a standard home visit is 450 EGP, wound dressing is 500 / 600 / 700 EGP (1 / 2 / 3 wounds), a GP home visit is 750 EGP, a physiotherapy session is 600 EGP, and post-operative care is 800 EGP (accompaniment from the hospital to home after discharge, as pre-arranged with the hospital). Prices step down as app volume grows, per the published phase price list in the app. Tourist residence packages (per day in USD/EUR, 26-day package "starting from"): assistant $25/$45 → $575/$1,030 (€530/€950); technician $35/$60 → $800/$1,375 (€735/€1,265); specialist $45/$75 → $1,030/$1,720 (€950/€1,580) — (12h/24h). The 4 extra days are not included by default: a substitute nurse at the level's normal daily rate, or the main nurse as overtime at a +25% premium (premium waived in the launch-offer month). The distance fee is included inside El Quseir. Payment: the full month is paid upfront — cash at the first visit with a receipt, or via InstaPay to the announced payment number; the provider is paid weekly every Thursday for completed days only; completed days already settled are not refundable. Cancellation: before the package starts = a full refund of the amount paid if paid via InstaPay (reviewed within 3 working days and transferred to the same number); a cash package needs no refund. After the start = refund of the remaining days at the package daily rate (package price ÷ 26) the same way; unworked extra days are refunded as well. The app commission on packages is the usual tier rate (Starter 15%, Pro 12%, Elite 8%) on the final package price.
+13) Health data and privacy: the app collects only the health data needed to provide the service: diagnosis, medications and notes, vital signs, wound photos (with your consent), your national ID and licence number if you are a provider, and a tourist's passport number to identify them on the visit summary and insurance report. Your data is stored on servers outside Egypt (Railway) and processed only to provide the service, support and settlement. Your data is never sold and is not shared with any third party except as required by law. Booking and medical records are kept for 5 years from the visit date, then deleted. Your data is seen only by the provider assigned to your booking and by the app administration for support and settlement. You may ask to see or delete your data by contacting the administration from inside the app, and the administration will reply. If your data is breached, the administration notifies you. Full details are in the Privacy Policy.
+14) Governing law, video consultations and capacity: your use of the app and these Terms are governed by Egyptian law, and the Egyptian courts have jurisdiction over any dispute. A video consultation is introductory only — not a final diagnosis, not a substitute for in-person examination, and not for emergencies; call the ambulance on 123 in an emergency. Bookings are made by an adult, or by a guardian on behalf of a minor or a patient who lacks capacity. Shifa Care is a technical intermediary platform that holds no medical licence and does not itself provide the medical service; the medical service contract is between the patient and the provider directly.
 
 By using the app you confirm you have read, understood and fully accepted these Terms & Conditions.`;
 
@@ -2815,7 +2969,9 @@ module.exports = {
   BAG_PRICE_EGP, BAG_WEEKLY_INSTALLMENT_EGP, BAG_FINAL_WEEK_EGP, BAG_INSTALLMENT_WEEKS,
   FIRST_VISIT_DISCOUNT_PCT, FIRST_VISIT_DISCOUNT_CAP_EGP, REFERRAL_CREDIT_EGP,
   HIGH_RISK_SERVICES, HIGH_RISK_CHECKLIST, HIGH_RISK_CHECKLIST_LABELS, isHighRiskService,
+  HIGH_RISK_CONSENT_VERSION, HIGH_RISK_RISKS, riskTextFor, riskTextHash,
   MIN_SERVICE_PRICE_EGP, NURSE_ONLY_SERVICES, isNurseOnlyService,
+  DOCTOR_ONLY_SERVICES, isDoctorOnlyService, DOCTOR_SPECIALTIES,
   VOLUME_BONUS_TIERS, WEEKLY_DOUBLE_THRESHOLD, STAY_BONUS_EGP, STAY_BONUS_DAYS, STAY_BONUS_MIN_CASES, POINTS,
   INTERVIEW_DIMENSIONS, INTERVIEW_COMMON, INTERVIEW_ROLE_QUESTIONS,
   HOTELS, MCQ, ENGLISH_CHECK, DANGER_SIGNS,
